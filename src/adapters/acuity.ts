@@ -10,13 +10,14 @@ import type {
 import {
   asArray,
   asRecord,
+  basicAuth,
   bookingsWithinRange,
   decimalToMinorUnits,
   defineAdapter,
   probeConnection,
   reqString,
 } from '../adapter-kit';
-import { UnibookingError } from '../errors';
+import { UnibookingError, type ErrorCode } from '../errors';
 import { assertValidRange, endFromDuration } from '../time';
 import { slotsWithinRange } from '../availability';
 
@@ -68,19 +69,22 @@ function parseClassSessionId(id: string): { appointmentTypeId: string; datetime:
   return { appointmentTypeId: id.slice(0, cut), datetime: id.slice(cut + 1) };
 }
 
-/** `YYYY-MM` months spanned by a range, as Acuity's `month` parameter wants
- *  one request per month. Capped so an absurd range cannot fan out unbounded. */
+/** `YYYY-MM` months spanned by a range widened by `padMs` each side, as
+ *  Acuity's `month` parameter wants one request per month. Capped so an absurd
+ *  range cannot fan out unbounded; padding can add a month at each end, so it
+ *  raises the cap by two rather than displace a month the range itself spans. */
 const MAX_MONTHS = 12;
 
-function monthsIn(range: TimeRange | undefined): string[] {
-  const startMs = range ? Date.parse(range.start) : Date.now();
-  const endMs = range ? Date.parse(range.end) : startMs;
+function monthsIn(range: TimeRange | undefined, padMs = 0): string[] {
+  const startMs = range ? Date.parse(range.start) - padMs : Date.now();
+  const endMs = range ? Date.parse(range.end) + padMs : startMs;
   if (Number.isNaN(startMs) || Number.isNaN(endMs)) return [monthKey(Date.now())];
+  const cap = MAX_MONTHS + (padMs > 0 ? 2 : 0);
   const months: string[] = [];
   const cursor = new Date(
     Date.UTC(new Date(startMs).getUTCFullYear(), new Date(startMs).getUTCMonth(), 1),
   );
-  while (cursor.getTime() <= endMs && months.length < MAX_MONTHS) {
+  while (cursor.getTime() <= endMs && months.length < cap) {
     months.push(monthKey(cursor.getTime()));
     cursor.setUTCMonth(cursor.getUTCMonth() + 1);
   }
@@ -166,10 +170,27 @@ function offsetToken(iso: string): string {
  *  requests (Vagaro 31, Setmore 62: same idea, same contract). */
 const MAX_AVAILABILITY_DAYS = 31;
 
-/** The `YYYY-MM-DD` dates (in `range.start`'s offset) that the window overlaps.
- *  Past the cap this throws: exhausting the loop and returning the first N days
- *  answered a quarter-long query with a month of slots and no indication that
- *  the rest had been dropped. */
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** The `YYYY-MM-DD` that is `days` after `date` (before, when negative). */
+function shiftDate(date: string, days: number): string {
+  const d = new Date(`${date}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+/** The UTC `YYYY-MM-DD` of an instant. */
+function utcDate(iso: string): string {
+  return new Date(Date.parse(iso)).toISOString().slice(0, 10);
+}
+
+/** The `YYYY-MM-DD` dates (in `range.start`'s offset) that the window overlaps,
+ *  plus the day either side: Acuity reads `date` in the account's timezone,
+ *  which can be a day off the caller's, and `slotsWithinRange` trims the extra.
+ *  The cap counts the caller's own days, so the padding never turns a range
+ *  away. Past the cap this throws: exhausting the loop and returning the first
+ *  N days answered a quarter-long query with a month of slots and no indication
+ *  that the rest had been dropped. */
 function datesInRange(startIso: string, endIso: string, cap = MAX_AVAILABILITY_DAYS): string[] {
   const offset = offsetToken(startIso);
   const endMs = Date.parse(endIso);
@@ -186,11 +207,40 @@ function datesInRange(startIso: string, endIso: string, cap = MAX_AVAILABILITY_D
       });
     }
     dates.push(dateStr);
-    const d = new Date(`${dateStr}T00:00:00Z`);
-    d.setUTCDate(d.getUTCDate() + 1);
-    dateStr = d.toISOString().slice(0, 10);
+    dateStr = shiftDate(dateStr, 1);
   }
-  return dates.length > 0 ? dates : [startIso.slice(0, 10)];
+  if (dates.length === 0) dates.push(startIso.slice(0, 10));
+  return [shiftDate(dates[0]!, -1), ...dates, shiftDate(dates[dates.length - 1]!, 1)];
+}
+
+/**
+ * `listBookings` page token. GET /appointments has no cursor, only `max` and
+ * `direction`, so the token records where a page stopped:
+ * `<start>|<id>,<id>,...`, the start of the page's last appointment as Acuity
+ * returned it (RFC3339) and the ids of every appointment already returned at
+ * exactly that instant. The next page asks again from the day before that
+ * instant and skips everything up to it, so nothing repeats or is skipped
+ * whatever order Acuity gives appointments that share a start.
+ */
+type ListCursor = { start: string; ms: number; ids: Set<string> };
+
+function encodeListCursor(start: string, ids: Iterable<string>): string {
+  return `${start}|${[...ids].join(',')}`;
+}
+
+function decodeListCursor(token: string): ListCursor {
+  const cut = token.indexOf('|');
+  const start = cut > 0 ? token.slice(0, cut) : '';
+  const ms = Date.parse(start);
+  if (!/^\d{4}-\d{2}-\d{2}T/.test(start) || Number.isNaN(ms)) {
+    throw new UnibookingError({
+      provider: 'acuity',
+      code: 'INVALID_INPUT',
+      message: `malformed pageToken "${token}"; pass a nextPageToken from listBookings`,
+    });
+  }
+  const ids = token.slice(cut + 1);
+  return { start, ms, ids: new Set(ids ? ids.split(',') : []) };
 }
 
 function splitName(name: string): { firstName: string; lastName: string } {
@@ -198,34 +248,44 @@ function splitName(name: string): { firstName: string; lastName: string } {
   return { firstName: first ?? name, lastName: rest.join(' ') };
 }
 
-/** Acuity marks firstName, lastName and email required on POST /appointments:
- *  email being "optional for admins" only. We send `admin=true` exactly when a
- *  staffId is present, so email is enforced only on the non-admin path, which is
- *  the one that previously produced an opaque upstream 400. */
-function requireCustomerFields(input: {
-  staffId?: string;
-  customer?: { name?: string; email?: string };
-}): { firstName: string; lastName: string; email?: string } {
-  const name = input.customer?.name;
-  const email = input.customer?.email;
-  const isAdmin = input.staffId !== undefined;
-  if (!name) {
+/** Acuity marks firstName, lastName and email required on POST /appointments
+ *  (`required_first_name`, `required_last_name`, `required_email`), email being
+ *  "optional for admins" only. Admin mode is never implied (see createBooking),
+ *  so email is enforced unless the caller opted into it. Checked here so the
+ *  caller gets the requirement by name, not an opaque upstream 400. */
+function requireCustomerFields(
+  customer: { name?: string; email?: string } | undefined,
+  admin: boolean,
+): { firstName: string; lastName: string; email?: string } {
+  const name = customer?.name;
+  const email = customer?.email;
+  const { firstName, lastName } = splitName(name ?? '');
+  if (!firstName) {
     throw new UnibookingError({
       provider: 'acuity',
       code: 'INVALID_INPUT',
       message: 'Acuity requires customer.name (firstName/lastName) to create an appointment',
     });
   }
-  if (!email && !isAdmin) {
+  if (!lastName) {
+    throw new UnibookingError({
+      provider: 'acuity',
+      code: 'INVALID_INPUT',
+      message:
+        `Acuity requires a lastName, and customer.name "${name}" is a single word; ` +
+        'pass the full name (first and last)',
+    });
+  }
+  if (!email && !admin) {
     throw new UnibookingError({
       provider: 'acuity',
       code: 'INVALID_INPUT',
       message:
         'Acuity requires customer.email to create an appointment ' +
-        '(it is optional only for admin bookings, i.e. when a staffId is supplied)',
+        '(it is optional only for admin bookings: providerOptions.admin with a staffId)',
     });
   }
-  return { ...splitName(name), ...(email ? { email } : {}) };
+  return { firstName, lastName, ...(email ? { email } : {}) };
 }
 
 function toBooking(raw: unknown): Booking {
@@ -278,15 +338,23 @@ function toBooking(raw: unknown): Booking {
   };
 }
 
+/** Acuity's error codes for "that time is taken", which it sends as a 400.
+ *  They are a booking conflict, not malformed input: a caller retrying another
+ *  slot needs to tell the two apart. */
+const SLOT_TAKEN = new Set(['not_available', 'no_available_calendar']);
+
 function parseAcuityError(
   _status: number,
   body: unknown,
-): { providerCode?: string; message?: string } {
+): { providerCode?: string; message?: string; code?: ErrorCode } {
   const b = body as any;
   if (!b || typeof b !== 'object') return {};
   return {
     ...(typeof b.message === 'string' ? { message: b.message } : {}),
     ...(typeof b.error === 'string' ? { providerCode: b.error } : {}),
+    ...(typeof b.error === 'string' && SLOT_TAKEN.has(b.error)
+      ? { code: 'CONFLICT' as const }
+      : {}),
   };
 }
 
@@ -338,7 +406,7 @@ export const acuity = defineAdapter<AcuityCredentials>({
   auth: (c) => ({
     headers: {
       authorization:
-        'accessToken' in c ? `Bearer ${c.accessToken}` : `Basic ${btoa(`${c.userId}:${c.apiKey}`)}`,
+        'accessToken' in c ? `Bearer ${c.accessToken}` : `Basic ${basicAuth(c.userId, c.apiKey)}`,
     },
   }),
   parseError: parseAcuityError,
@@ -377,9 +445,11 @@ export const acuity = defineAdapter<AcuityCredentials>({
     const fetchClass = async (id: string): Promise<ClassSession> => {
       const { appointmentTypeId, datetime } = parseClassSessionId(id);
       const c = await http.resolve();
-      const found = (
-        await classesForType(c, appointmentTypeId, monthsIn({ start: datetime, end: datetime }))
-      ).find((k) => k.id === id);
+      // Acuity files a class under the month of its local datetime, which is
+      // exactly the id's own date as written: the UTC month can be the next one.
+      const found = (await classesForType(c, appointmentTypeId, [datetime.slice(0, 7)])).find(
+        (k) => k.id === id,
+      );
       if (found === undefined) {
         throw new UnibookingError({
           provider: 'acuity',
@@ -393,7 +463,10 @@ export const acuity = defineAdapter<AcuityCredentials>({
     return {
       async listClasses(query) {
         const c = await http.resolve();
-        const months = monthsIn(query?.range);
+        // Acuity buckets classes by the account-local month, which near a month
+        // boundary is the UTC month either side: ask for the months a day either
+        // side of the window too, and let the overlap filter below drop extras.
+        const months = monthsIn(query?.range, DAY_MS);
         // Acuity's classes endpoint is per appointment type, so without an
         // explicit serviceId every class-flagged type has to be asked. Bounded by
         // the number of class types the account has, not by the range.
@@ -419,6 +492,20 @@ export const acuity = defineAdapter<AcuityCredentials>({
 
       async enrollInClass(input) {
         const { appointmentTypeId } = parseClassSessionId(input.classId);
+        // Acuity sets `notes` only on an admin booking, and an admin booking
+        // skips the availability checks a class's capacity relies on. Sent
+        // without admin they are silently dropped, so refuse them instead.
+        if (input.notes) {
+          throw new UnibookingError({
+            provider: 'acuity',
+            code: 'UNSUPPORTED',
+            message:
+              'Acuity accepts appointment notes only on admin bookings, which bypass class ' +
+              'capacity checks; enrol without notes, then set them with ' +
+              'updateBooking(booking.id, { title: notes })',
+          });
+        }
+        const customer = requireCustomerFields(input.customer, false);
         const c = await http.resolve();
         const session = await fetchClass(input.classId);
         // Acuity has no class waitlist, so a full class is always a hard
@@ -440,9 +527,8 @@ export const acuity = defineAdapter<AcuityCredentials>({
           body: {
             appointmentTypeID: appointmentTypeId,
             datetime: session.range.start,
-            ...requireCustomerFields({ customer: input.customer }),
+            ...customer,
             ...(input.customer.phone ? { phone: input.customer.phone } : {}),
-            ...(input.notes ? { notes: input.notes } : {}),
           },
         });
         return { ...toBooking(res), classId: input.classId };
@@ -539,25 +625,37 @@ export const acuity = defineAdapter<AcuityCredentials>({
       },
       async createBooking(input) {
         assertValidRange(input.range, 'acuity');
+        // "Booking as an admin disables availability and attribute validations":
+        // an admin booking is accepted over an occupied slot. So it is never
+        // implied by a staffId (a client-mode booking takes `calendarID` too);
+        // a caller who wants it, e.g. to book without an email, opts in with
+        // `providerOptions.admin`, which is a query switch, not a body field.
+        const { admin, ...extra } = input.providerOptions ?? {};
+        const asAdmin = admin === true;
+        if (asAdmin && !input.staffId && extra.calendarID === undefined) {
+          throw new UnibookingError({
+            provider: 'acuity',
+            code: 'INVALID_INPUT',
+            message: 'Acuity admin bookings require a calendar: pass a staffId (calendarID)',
+          });
+        }
+        const appointmentTypeID = requireService(input.serviceId);
+        const customer = requireCustomerFields(input.customer, asAdmin);
         const c = await http.resolve();
         const res = await http.request(c, {
           method: 'POST',
           path: 'appointments',
-          // `admin=true` bypasses availability checks and unlocks `notes`, but Acuity
-          // REQUIRES a valid `calendarID` in admin mode, so only enable it when a
-          // staffId (calendarID) is present; otherwise Acuity picks the calendar and
-          // validates availability normally.
           query: {
-            ...(input.staffId ? { admin: true } : {}),
+            ...(asAdmin ? { admin: true } : {}),
             ...(input.notify === false ? { noEmail: true } : {}),
           },
           body: {
-            appointmentTypeID: requireService(input.serviceId),
+            appointmentTypeID,
             datetime: input.range.start,
             ...(input.staffId ? { calendarID: input.staffId } : {}),
-            ...requireCustomerFields(input),
+            ...customer,
             ...(input.customer?.phone ? { phone: input.customer.phone } : {}),
-            ...input.providerOptions,
+            ...extra,
           },
         });
         return toBooking(res);
@@ -653,29 +751,69 @@ export const acuity = defineAdapter<AcuityCredentials>({
 
       async listBookings(query) {
         assertValidRange(query.range, 'acuity');
+        const after = query.pageToken !== undefined ? decodeListCursor(query.pageToken) : undefined;
         const c = await http.resolve();
-        const res = await http.request(c, {
-          path: 'appointments',
-          query: {
-            minDate: query.range.start.slice(0, 10),
-            maxDate: query.range.end.slice(0, 10),
-            max: query.limit ?? 100,
-            // Acuity "calendar" is the closest thing to a staff filter.
-            calendarID: query.staffId,
-            // `noShow` rides on top of `canceled` (see `toBooking`), so a no_show
-            // query has to ask for cancelled rows too: leaving the default
-            // excluded exactly the appointments it was looking for.
-            canceled: query.status === 'cancelled' || query.status === 'no_show' ? true : undefined,
-          },
-        });
-        // minDate/maxDate are whole dates in the business timezone, so Acuity
-        // returns the entire end day (and part of the start day) regardless of the
-        // range's times. Trim to the instants the caller actually asked for.
-        const bookings = bookingsWithinRange(
-          asArray(res, 'acuity', 'appointments').map(toBooking),
-          query.range,
-        );
-        return { bookings };
+        const limit = query.limit ?? 100;
+        // minDate/maxDate are whole dates in the business timezone, which can be
+        // a day either side of the UTC date: ask for one more day each side.
+        // Resuming starts again from the day before the cursor.
+        const firstDate = shiftDate(utcDate(query.range.start), -1);
+        const resumeDate = after ? shiftDate(utcDate(after.start), -1) : firstDate;
+        const fetchRows = async (max: number) =>
+          asArray(
+            await http.request(c, {
+              path: 'appointments',
+              query: {
+                minDate: resumeDate > firstDate ? resumeDate : firstDate,
+                maxDate: shiftDate(utcDate(query.range.end), 1),
+                max,
+                // Oldest first: the default (DESC) with a `max` cap kept the
+                // latest appointments and dropped the earliest, with no cursor.
+                direction: 'ASC',
+                // Acuity "calendar" is the closest thing to a staff filter.
+                calendarID: query.staffId,
+                // `noShow` rides on top of `canceled` (see `toBooking`), so a
+                // no_show query has to ask for cancelled rows too: leaving the
+                // default excluded exactly the appointments it was looking for.
+                canceled:
+                  query.status === 'cancelled' || query.status === 'no_show' ? true : undefined,
+              },
+            }),
+            'acuity',
+            'appointments',
+          ).map(toBooking);
+        const isNew = (b: Booking): boolean => {
+          if (after === undefined) return true;
+          const ms = Date.parse(b.range.start);
+          return ms > after.ms || (ms === after.ms && !after.ids.has(b.id));
+        };
+        let max = limit;
+        let rows = await fetchRows(max);
+        let fresh = rows.filter(isNew);
+        // The re-read from the day before the cursor can fill a whole response
+        // with appointments already returned; ask for more until something new
+        // shows up or Acuity runs out, so paging can never stall.
+        while (rows.length > 0 && rows.length === max && fresh.length === 0) {
+          max *= 2;
+          rows = await fetchRows(max);
+          fresh = rows.filter(isNew);
+        }
+        const page = max > limit ? fresh.slice(0, limit) : fresh;
+        const more = (max > 0 && rows.length === max) || fresh.length > page.length;
+        const last = page[page.length - 1];
+        const lastMs = last ? Date.parse(last.range.start) : NaN;
+        // Nothing after an appointment that already starts past the window can
+        // be in it, so a full page that reaches that far ends the walk.
+        const nextPageToken =
+          more && last && lastMs < Date.parse(query.range.end)
+            ? encodeListCursor(last.range.start, [
+                ...(after && after.ms === lastMs ? after.ids : []),
+                ...page.filter((b) => Date.parse(b.range.start) === lastMs).map((b) => b.id),
+              ])
+            : undefined;
+        // Trim the widened whole-day window to the instants actually asked for.
+        const bookings = bookingsWithinRange(page, query.range);
+        return { bookings, ...(nextPageToken !== undefined ? { nextPageToken } : {}) };
       },
 
       async searchAvailability(query): Promise<AvailabilitySlot[]> {

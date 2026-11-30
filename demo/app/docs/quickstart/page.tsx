@@ -121,7 +121,7 @@ try {
         To use Square instead, change the import to <code>unibooking/adapters/square</code> and pass
         its credentials (<code>accessToken</code>, <code>locationId</code>). The calls above stay
         the same. Booking platforms usually also need a <code>serviceId</code> and{' '}
-        <code>staffId</code> to create a booking: see each provider&apos;s page.
+        <code>staffId</code>{' '}to create a booking: see each provider&apos;s page.
       </Callout>
 
       <H2>Next steps</H2>

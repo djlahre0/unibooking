@@ -36,6 +36,11 @@ export interface VEvent {
   location?: string;
   /** DTSTART is a DATE (`VALUE=DATE`): a whole-day event. */
   allDay?: boolean;
+  /** DTSTART as written, when it is a local time in a TZID this runtime
+   *  resolves: the zone and the wall-clock `2026-01-05T10:00:00`. A zoned
+   *  series repeats on that wall clock (RFC 5545 §3.3.10), which `start`, one
+   *  instant, cannot say. */
+  startZone?: { tzid: string; local: string };
   raw: string;
 }
 
@@ -204,6 +209,7 @@ export function parseICS(text: string): VEvent[] {
           ...(cur.description !== undefined ? { description: cur.description } : {}),
           ...(cur.location !== undefined ? { location: cur.location } : {}),
           ...(cur._allDayStart ? { allDay: true } : {}),
+          ...(cur.startZone !== undefined ? { startZone: cur.startZone } : {}),
         });
       }
       cur = null;
@@ -253,6 +259,14 @@ export function parseICS(text: string): VEvent[] {
         cur._allDayStart = params.VALUE === 'DATE' || /^\d{8}$/.test(value);
         const s = icalDateToInstant(value, params);
         if (s !== undefined) cur.start = s;
+        // The cases `icalDateToInstant` reads in the zone, not as UTC.
+        const local = cur._allDayStart || value.endsWith('Z') ? undefined : basicToIsoLocal(value);
+        const tzid = params.TZID;
+        if (local !== undefined && tzid && zoneOffsetMinutes(tzid, new Date(0)) !== null) {
+          cur.startZone = { tzid, local };
+        } else {
+          delete cur.startZone;
+        }
         break;
       }
       case 'DTEND': {
@@ -322,7 +336,7 @@ function applyDuration(start: string, dur: string): string | undefined {
 const DAY_MS = 86_400_000;
 
 /** Guards a runaway RRULE (e.g. unbounded DAILY over a decade-wide window) from
- *  hanging: never generate more than this many candidate occurrences. Hitting it
+ *  hanging: never generate more than this many in-window occurrences. Hitting it
  *  stops generation: a partial result is acceptable for this fallback. */
 const RECURRENCE_HARD_CAP = 1000;
 
@@ -367,6 +381,25 @@ function addMonthsUTC(baseMs: number, months: number): number | undefined {
   );
 }
 
+/** Calendar months from the UTC month of one instant to that of another. */
+function monthsBetweenUTC(fromMs: number, toMs: number): number {
+  const from = new Date(fromMs);
+  const to = new Date(toMs);
+  return (to.getUTCFullYear() - from.getUTCFullYear()) * 12 + to.getUTCMonth() - from.getUTCMonth();
+}
+
+/** How many of a MONTHLY/YEARLY series' first `steps` steps are occurrences:
+ *  all of them, unless DTSTART is on a day some months lack (`addMonthsUTC`
+ *  ignores those steps). The walk is bounded by the months since DTSTART. */
+function validMonthSteps(baseMs: number, stepMonths: number, steps: number): number {
+  if (new Date(baseMs).getUTCDate() <= 28) return steps;
+  let valid = 0;
+  for (let k = 0; k < steps; k++) {
+    if (addMonthsUTC(baseMs, k * stepMonths) !== undefined) valid++;
+  }
+  return valid;
+}
+
 /** Shallow-clone the master as a concrete occurrence: DTSTART/DTEND set to this
  *  instant (duration preserved), RRULE dropped, and a synthetic RECURRENCE-ID at
  *  the occurrence start so expanded siblings sharing a booking id can be told
@@ -381,6 +414,8 @@ function toOccurrence(master: VEvent, startMs: number, durationMs: number): VEve
     recurrenceInstant: start,
   };
   delete occ.rrule;
+  // The master's wall clock, which is not this occurrence's.
+  delete occ.startZone;
   return occ;
 }
 
@@ -401,8 +436,12 @@ function toOccurrence(master: VEvent, startMs: number, durationMs: number): VEve
  * BYYEARDAY, BYHOUR/BYMINUTE/BYSECOND, numeric-prefixed BYDAY (e.g. 2MO), BYDAY
  * on a non-WEEKLY frequency, an unrecognized/invalid part, or an unusable value.
  *
- * Weekday and interval math run against the UTC day-of-week; local-weekday and
- * DST subtleties are NOT modeled (acceptable: the server-side expand is primary).
+ * A DTSTART anchored in a TZID repeats on that zone's wall clock (RFC 5545
+ * §3.3.10): occurrences, their weekdays and their months are generated as
+ * local times, and each is converted to an instant on its own, a time a DST
+ * change skips or repeats as §3.3.5 says (`localToInstant`). So 10:00 New York
+ * stays 10:00 on both sides of a change. A UTC or floating DTSTART, or a zone
+ * this runtime cannot resolve, steps in UTC.
  */
 export function expandRecurrence(event: VEvent, windowStart: string, windowEnd: string): VEvent[] {
   // Not a series master we can expand: no RRULE, an already-concrete override, or
@@ -420,7 +459,24 @@ export function expandRecurrence(event: VEvent, windowStart: string, windowEnd: 
   const endMs = Date.parse(event.end);
   const winStartMs = Date.parse(windowStart);
   const winEndMs = Date.parse(windowEnd);
-  if ([startMs, endMs, winStartMs, winEndMs].some((n) => Number.isNaN(n))) return [event];
+  // Occurrences are generated on a clock: the zone's wall clock for a zoned
+  // DTSTART, read as if it were UTC so the date arithmetic below works on local
+  // dates and times, and UTC itself otherwise. `instantOf` turns a time on that
+  // clock into the occurrence's instant.
+  const zone = event.startZone;
+  const clockStartMs = zone ? Date.parse(zone.local + 'Z') : startMs;
+  const instantOf = zone
+    ? (clockMs: number): number =>
+        Date.parse(
+          localToInstant(new Date(clockMs).toISOString().slice(0, 19), zone.tzid, (ms) =>
+            formatWithOffset(ms, 0),
+          ) ?? '',
+        )
+    : (clockMs: number): number => clockMs;
+  if ([startMs, endMs, winStartMs, winEndMs, clockStartMs].some((n) => Number.isNaN(n))) {
+    return [event];
+  }
+  // Instants: DTEND's exact duration applies to every occurrence (§3.8.5.3).
   const durationMs = endMs - startMs;
 
   // Parse the RRULE into parts; bail on any part outside the supported subset.
@@ -476,47 +532,93 @@ export function expandRecurrence(event: VEvent, windowStart: string, windowEnd: 
 
   // Candidate starts are generated in non-decreasing order and bounded by COUNT,
   // UNTIL, the window's far edge, and the hard cap, so the loops always halt.
+  //
+  // Generation begins just short of the window rather than at DTSTART: a series
+  // years older than the window would otherwise spend the whole cap on
+  // occurrences before it and expand to nothing. `occCount` starts at the number
+  // of occurrences skipped that way, so COUNT is still counted from DTSTART, and
+  // only starts that overlap the window count toward the cap.
   const candidates: number[] = [];
   let occCount = 0;
+  // An occurrence starting at or before this instant is over by the window's
+  // start.
+  const nearMs = winStartMs - durationMs;
+  // The same on the generating clock, or earlier: no zone is a day from UTC,
+  // so a local time two days before `nearMs` is an instant before it.
+  const nearClockMs = zone ? nearMs - 2 * DAY_MS : nearMs;
+  const spent = (): boolean => count !== undefined && occCount >= count;
 
   if (byday !== undefined) {
     // WEEKLY + BYDAY: walk active weeks (every `interval`-th week from the week
     // containing DTSTART, per WKST), emitting the requested weekdays in order.
     const weekPos = (dow: number): number => (dow - wkstDow + 7) % 7;
     const sortedDays = [...new Set(byday)].sort((a, b) => weekPos(a) - weekPos(b));
-    const startDayIndex = Math.floor(startMs / DAY_MS);
-    const timeOfDayMs = startMs - startDayIndex * DAY_MS;
+    const startDayIndex = Math.floor(clockStartMs / DAY_MS);
+    const timeOfDayMs = clockStartMs - startDayIndex * DAY_MS;
     const startDow = new Date(startDayIndex * DAY_MS).getUTCDay();
     const weekStartDayIndex = startDayIndex - weekPos(startDow);
 
-    outer: for (let week = 0; week <= RECURRENCE_HARD_CAP; week++) {
+    // Every start in an active week before this one falls before the next
+    // active week begins, and that is no later than `nearClockMs`.
+    const firstWeek = Math.max(
+      0,
+      Math.floor(
+        (nearClockMs - (weekStartDayIndex * DAY_MS + timeOfDayMs)) / (interval * 7 * DAY_MS),
+      ),
+    );
+    if (firstWeek > 0) {
+      // The first week only counts from DTSTART's weekday on (see below).
+      const inFirstWeek = sortedDays.filter((dow) => weekPos(dow) >= weekPos(startDow)).length;
+      occCount = inFirstWeek + (firstWeek - 1) * sortedDays.length;
+    }
+
+    outer: for (let week = firstWeek; week <= firstWeek + RECURRENCE_HARD_CAP; week++) {
+      if (spent()) break; // COUNT ran out before the window
       const weekBase = weekStartDayIndex + week * interval * 7;
       for (const dow of sortedDays) {
-        const s = (weekBase + weekPos(dow)) * DAY_MS + timeOfDayMs;
-        if (s < startMs) continue; // first week: days before DTSTART don't count
+        const t = (weekBase + weekPos(dow)) * DAY_MS + timeOfDayMs;
+        if (t < clockStartMs) continue; // first week: days before DTSTART don't count
+        const s = instantOf(t);
         if (untilMs !== undefined && s > untilMs) break outer;
         if (s >= winEndMs) break outer; // monotonic: nothing later can overlap
-        candidates.push(s);
+        if (s > nearMs) candidates.push(s);
         occCount++;
-        if (count !== undefined && occCount >= count) break outer;
+        if (spent()) break outer;
         if (candidates.length >= RECURRENCE_HARD_CAP) break outer;
       }
     }
   } else {
     // One occurrence per step: DAILY / WEEKLY (DTSTART's weekday) / MONTHLY /
     // YEARLY. MONTHLY/YEARLY skip invalid calendar dates (e.g. Feb 31 / Feb 29).
-    for (let n = 0; candidates.length < RECURRENCE_HARD_CAP && n <= RECURRENCE_HARD_CAP * 2; n++) {
-      let s: number | undefined;
-      if (freq === 'DAILY') s = startMs + n * interval * DAY_MS;
-      else if (freq === 'WEEKLY') s = startMs + n * interval * 7 * DAY_MS;
-      else if (freq === 'MONTHLY') s = addMonthsUTC(startMs, n * interval);
-      else s = addMonthsUTC(startMs, n * interval * 12); // YEARLY
-      if (s === undefined) continue; // invalid calendar date: ignored per RFC
+    const stepMs =
+      freq === 'DAILY' ? interval * DAY_MS : freq === 'WEEKLY' ? interval * 7 * DAY_MS : undefined;
+    const stepMonths = freq === 'YEARLY' ? interval * 12 : interval;
+    // Steps before `first` start before `nearClockMs`: a whole number of steps
+    // short of it, or in a calendar month before its month.
+    const first = Math.max(
+      0,
+      stepMs !== undefined
+        ? Math.floor((nearClockMs - clockStartMs) / stepMs)
+        : Math.floor(monthsBetweenUTC(clockStartMs, nearClockMs) / stepMonths),
+    );
+    if (count !== undefined) {
+      occCount = stepMs !== undefined ? first : validMonthSteps(clockStartMs, stepMonths, first);
+    }
+    for (
+      let n = first;
+      !spent() && candidates.length < RECURRENCE_HARD_CAP && n <= first + RECURRENCE_HARD_CAP * 2;
+      n++
+    ) {
+      const t =
+        stepMs !== undefined
+          ? clockStartMs + n * stepMs
+          : addMonthsUTC(clockStartMs, n * stepMonths);
+      if (t === undefined) continue; // invalid calendar date: ignored per RFC
+      const s = instantOf(t);
       if (untilMs !== undefined && s > untilMs) break;
       if (s >= winEndMs) break; // monotonic: nothing later can overlap
-      candidates.push(s);
+      if (s > nearMs) candidates.push(s);
       occCount++;
-      if (count !== undefined && occCount >= count) break;
     }
   }
 
@@ -705,8 +807,10 @@ export function patchICS(raw: string, changes: PatchVEventInput, targetOrdinal?:
   function retimed(existing: string, name: 'DTSTART' | 'DTEND', instant: string): string {
     // The TZID param may be DQUOTEd (`TZID="America/New_York"`, legal per
     // RFC5545 §3.2); keeping the quotes would fail zone resolution and silently
-    // flatten the property to UTC.
-    const tzid = stripQuotes(/^[^:]*;(?:[^:]*;)*TZID=("[^"]*"|[^;:]+)/i.exec(existing)?.[1] ?? '');
+    // flatten the property to UTC. Read by splitting the parameters, never with
+    // a pattern: a nested quantifier here backtracked exponentially on a line
+    // with many parameters and no TZID.
+    const tzid = contentParams(existing).params.TZID ?? '';
     if (tzid) {
       const local = instantToICalLocal(instant, tzid);
       if (local !== undefined) return `${name};TZID=${quoteParam(tzid)}:${local}`;
@@ -782,6 +886,9 @@ export function patchICS(raw: string, changes: PatchVEventInput, targetOrdinal?:
     }
     out.push(line);
   }
+  // A document that ended with a line break splits into a final empty line;
+  // re-joining it would end the output with a blank line.
+  while (out.length > 0 && out[out.length - 1] === '') out.pop();
   return out.map(foldLine).join('\r\n') + '\r\n';
 }
 
@@ -960,7 +1067,9 @@ export function overrideICS(raw: string, ref: OccurrenceRef, changes: PatchVEven
     ...props,
     propertyIn('RECURRENCE-ID', form, ref.instant),
     propertyIn('DTSTART', form, ref.instant),
-    propertyIn('DTEND', form, end),
+    // A DTEND must be later than DTSTART (§3.8.2.2): an occurrence of a series
+    // with no duration has none, like its master.
+    ...(durationMs > 0 ? [propertyIn('DTEND', form, end)] : []),
     `DTSTAMP:${instantToICalUTC(changes.stamp)}`,
     ...nested,
     'END:VEVENT',

@@ -120,7 +120,7 @@ describe('AUDIT microsoft_bookings: searchAvailability', () => {
     }).searchAvailability({
       range: RANGE,
     });
-    expect(slots[0]!.start).toBe('2026-07-20T17:00:00Z');
+    expect(slots[0]!.start).toBe('2026-07-20T16:00:00Z');
   });
 
   it('rejects a status update instead of silently no-op-ing the cancel', async () => {

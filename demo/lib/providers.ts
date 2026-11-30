@@ -87,14 +87,22 @@ export function isDirect(provider: string): boolean {
   return DIRECT_PROVIDERS.has(provider);
 }
 
-/** Build a BookingClient. `Object.hasOwn` guard avoids prototype-key lookups. */
+/** Build a BookingClient. `Object.hasOwn` guard avoids prototype-key lookups.
+ *  `fetch` is for the server, which passes one that will not follow a
+ *  provider's redirect to another host (see `lib/server-fetch.ts`); the browser
+ *  passes none and uses its own. */
 export function makeClient(
   provider: string,
   creds: Record<string, string>,
   baseUrl?: string,
+  fetch?: typeof globalThis.fetch,
 ): BookingClient {
   if (!Object.hasOwn(ADAPTERS, provider)) throw new Error(`Unknown provider: ${provider}`);
-  return ADAPTERS[provider](creds, { timeoutMs: 10_000, ...(baseUrl ? { baseUrl } : {}) });
+  return ADAPTERS[provider](creds, {
+    timeoutMs: 10_000,
+    ...(baseUrl ? { baseUrl } : {}),
+    ...(fetch ? { fetch } : {}),
+  });
 }
 
 /* ═══════════════════════════════════════════════════════════

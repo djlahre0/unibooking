@@ -379,7 +379,7 @@ export default function StaffTab(props: StaffTabProps) {
                               </button>
                             ) : caps.staffDeactivate ? (
                               <span className="cal-muted">
-                                {label} can&apos;t delete staff; set Status to Inactive instead.
+                                {label}{' '}can&apos;t delete staff; set Status to Inactive instead.
                               </span>
                             ) : null}
                           </div>

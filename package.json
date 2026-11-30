@@ -1,6 +1,6 @@
 {
   "name": "unibooking",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Stateless, unified CRUD for booking & calendar providers (Google, Outlook, Square, Acuity, Apple/CalDAV, and more).",
   "type": "module",
   "license": "MIT",
@@ -12,6 +12,10 @@
   "homepage": "https://github.com/djlahre0/unibooking#readme",
   "bugs": {
     "url": "https://github.com/djlahre0/unibooking/issues"
+  },
+  "funding": {
+    "type": "buymeacoffee",
+    "url": "https://buymeacoffee.com/djlahre0"
   },
   "sideEffects": false,
   "main": "./dist/index.cjs",
@@ -100,6 +104,25 @@
       }
     },
     "./package.json": "./package.json"
+  },
+  "typesVersions": {
+    "*": {
+      "adapters/*": [
+        "./dist/adapters/*.d.ts"
+      ],
+      "webhooks/*": [
+        "./dist/webhooks/*.d.ts"
+      ],
+      "connections": [
+        "./dist/connections.d.ts"
+      ],
+      "oauth": [
+        "./dist/oauth/index.d.ts"
+      ],
+      "oauth/*": [
+        "./dist/oauth/*.d.ts"
+      ]
+    }
   },
   "scripts": {
     "build": "tsup",

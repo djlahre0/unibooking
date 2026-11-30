@@ -16,7 +16,7 @@ import {
   probeConnection,
   reqString,
 } from '../adapter-kit';
-import { UnibookingError, isUnibookingError } from '../errors';
+import { UnibookingError, isUnibookingError, type ErrorCode } from '../errors';
 import { allDayDates, allDayInstant, assertAllDayInput, assertValidRange } from '../time';
 import { assertSlotRules, computeSlots, slotRulesOf } from '../availability';
 import type { HttpContext } from '../http';
@@ -97,15 +97,11 @@ function textFields(input: { description?: string; location?: string }): Record<
   };
 }
 
-/** The calendarList entry for a calendar, after setting its colour if given.
- *  RGB colours need `colorRgbFormat=true` and a foreground to go with them. */
-async function readCalendarEntry(
-  http: HttpContext<GoogleCredentials>,
-  c: GoogleCredentials,
-  id: string,
-  color: string | undefined,
-): Promise<Calendar> {
-  const path = `users/me/calendarList/${encodeURIComponent(id)}`;
+/** A caller's calendar colour as `#RRGGBB`, or INVALID_INPUT. Checked before
+ *  any request: the colour is set in a second call, after the calendar itself
+ *  is written, so rejecting it there left a created (or renamed) calendar
+ *  behind the error, and a retry made another. */
+function requestedColor(color: string | undefined): string | undefined {
   const bg = color ? hexColor(color) : undefined;
   if (color && !bg) {
     throw new UnibookingError({
@@ -114,6 +110,19 @@ async function readCalendarEntry(
       message: 'color must be #RRGGBB',
     });
   }
+  return bg;
+}
+
+/** The calendarList entry for a calendar, after setting its colour (`bg`, from
+ *  `requestedColor`) if given. RGB colours need `colorRgbFormat=true` and a
+ *  foreground to go with them. */
+async function readCalendarEntry(
+  http: HttpContext<GoogleCredentials>,
+  c: GoogleCredentials,
+  id: string,
+  bg: string | undefined,
+): Promise<Calendar> {
+  const path = `users/me/calendarList/${encodeURIComponent(id)}`;
   const res = bg
     ? await http.request(c, {
         method: 'PATCH',
@@ -123,6 +132,40 @@ async function readCalendarEntry(
       })
     : await http.request(c, { path });
   return toCalendar(res);
+}
+
+/** The calendarList entry for a calendar, raw: read before a write that only
+ *  the calendar's owner may make. `listCalendars` names the primary calendar
+ *  by its email id and a shared calendar by its owner's id, so the id alone
+ *  says neither which calendar is primary nor whose it is. */
+async function calendarEntry(
+  http: HttpContext<GoogleCredentials>,
+  c: GoogleCredentials,
+  id: string,
+): Promise<Record<string, any>> {
+  const res = await http.request(c, { path: `users/me/calendarList/${encodeURIComponent(id)}` });
+  return asRecord(res, 'google', 'calendarListEntry');
+}
+
+function primaryUndeletable(): UnibookingError {
+  return new UnibookingError({
+    provider: 'google',
+    code: 'INVALID_INPUT',
+    message: "The primary calendar can't be deleted",
+  });
+}
+
+/** FORBIDDEN for a change to a calendar shared with this account. Only the
+ *  calendar's owner may delete it or change its own properties (Google:
+ *  "Calendars vs CalendarList"). */
+function notOwner(entry: Record<string, any>, id: string, what: string): UnibookingError {
+  const name = toCalendar(entry).name;
+  const role = typeof entry.accessRole === 'string' ? entry.accessRole : 'no';
+  return new UnibookingError({
+    provider: 'google',
+    code: 'FORBIDDEN',
+    message: `Calendar "${name}" (${id}) is shared with this account with ${role} access: ${what}`,
+  });
 }
 
 /** Black or white, whichever reads better on `hex`. */
@@ -338,16 +381,22 @@ async function openChannel(
   return toWatch(res);
 }
 
+/** The `reason`s Google Calendar puts on a 403 that is throttling, not a
+ *  permission verdict: backing off fixes it, and the connection is healthy. */
+const THROTTLE_REASONS = new Set(['rateLimitExceeded', 'userRateLimitExceeded', 'quotaExceeded']);
+
 function parseGoogleError(
-  _status: number,
+  status: number,
   body: unknown,
-): { providerCode?: string; message?: string } {
+): { providerCode?: string; message?: string; code?: ErrorCode } {
   const err = (body as any)?.error;
   if (!err) return {};
-  const providerCode = err.status ?? err.errors?.[0]?.reason;
+  const reason = err.errors?.[0]?.reason;
+  const providerCode = err.status ?? reason;
   return {
     ...(typeof err.message === 'string' ? { message: err.message } : {}),
     ...(typeof providerCode === 'string' ? { providerCode } : {}),
+    ...(status === 403 && THROTTLE_REASONS.has(reason) ? { code: 'RATE_LIMIT' as const } : {}),
   };
 }
 
@@ -487,11 +536,27 @@ export const google = defineAdapter<GoogleCredentials>({
           orderBy: 'startTime', // requires singleEvents
           maxResults: query.limit ?? 50,
           pageToken: query.pageToken,
+          // Google leaves cancelled (deleted) events out unless asked, so a
+          // `status: 'cancelled'` query has nothing to filter without this.
+          ...(query.status === 'cancelled' ? { showDeleted: true } : {}),
         },
       });
-      const items = asArray(res?.items, 'google', 'events.items');
+      const bookings: Booking[] = [];
+      for (const raw of asArray(res?.items, 'google', 'events.items')) {
+        const e = asRecord(raw, 'google', 'event');
+        // A deleted event is only guaranteed its `id` (a cancelled instance of
+        // a series: `recurringEventId` and `originalStartTime` too). With no
+        // times there is no booking to report; `syncBookings` skips them too.
+        if (
+          e.status === 'cancelled' &&
+          (pointToInstant(e.start) === undefined || pointToInstant(e.end) === undefined)
+        ) {
+          continue;
+        }
+        bookings.push(toBooking(e));
+      }
       return {
-        bookings: items.map(toBooking),
+        bookings,
         ...(typeof res?.nextPageToken === 'string' ? { nextPageToken: res.nextPageToken } : {}),
       };
     },
@@ -612,6 +677,7 @@ export const google = defineAdapter<GoogleCredentials>({
           message: 'createCalendar requires a name',
         });
       }
+      const bg = requestedColor(input.color);
       const c = await http.resolve();
       const created = await http.request(c, {
         method: 'POST',
@@ -624,10 +690,11 @@ export const google = defineAdapter<GoogleCredentials>({
         },
       });
       const id = reqString(created?.id, 'google', 'calendar.id');
-      return readCalendarEntry(http, c, id, input.color);
+      return readCalendarEntry(http, c, id, bg);
     },
 
     async updateCalendar(id, input) {
+      const bg = requestedColor(input.color);
       const c = await http.resolve();
       const body = {
         ...(input.name !== undefined ? { summary: input.name } : {}),
@@ -636,24 +703,60 @@ export const google = defineAdapter<GoogleCredentials>({
         ...input.providerOptions,
       };
       if (Object.keys(body).length > 0) {
+        // These are the calendar's own properties, which only its owner may
+        // change. On a calendar shared with this account, a name is the
+        // account's own `summaryOverride`, the name `listCalendars` reports.
+        const entry = await calendarEntry(http, c, id);
+        if (entry.accessRole !== 'owner') {
+          if (
+            input.name === undefined ||
+            input.timezone !== undefined ||
+            input.description !== undefined ||
+            Object.keys(input.providerOptions ?? {}).length > 0
+          ) {
+            throw notOwner(
+              entry,
+              id,
+              'only its owner can change its time zone, description or other properties. Nothing was changed.',
+            );
+          }
+          const res = await http.request(c, {
+            method: 'PATCH',
+            path: `users/me/calendarList/${encodeURIComponent(id)}`,
+            ...(bg ? { query: { colorRgbFormat: true } } : {}),
+            body: {
+              summaryOverride: input.name,
+              ...(bg ? { backgroundColor: bg, foregroundColor: readableOn(bg) } : {}),
+            },
+          });
+          return toCalendar(res);
+        }
         await http.request(c, {
           method: 'PATCH',
           path: `calendars/${encodeURIComponent(id)}`,
           body,
         });
       }
-      return readCalendarEntry(http, c, id, input.color);
+      return readCalendarEntry(http, c, id, bg);
     },
 
+    /** Deletes a calendar this account owns. The primary calendar can never
+     *  be deleted, and a calendar shared with the account only by its owner:
+     *  both are refused before anything is sent. Removing a shared calendar
+     *  from the account's list (calendarList.delete) is a different act: the
+     *  calendar and its events stay for everyone else. */
     async deleteCalendar(id) {
-      if (id === 'primary') {
-        throw new UnibookingError({
-          provider: 'google',
-          code: 'INVALID_INPUT',
-          message: "The primary calendar can't be deleted",
-        });
-      }
+      if (id === 'primary') throw primaryUndeletable();
       const c = await http.resolve();
+      const entry = await calendarEntry(http, c, id);
+      if (entry.primary === true) throw primaryUndeletable();
+      if (entry.accessRole !== 'owner') {
+        throw notOwner(
+          entry,
+          id,
+          "only its owner can delete it. Nothing was deleted; to stop seeing it, remove it from this account's calendar list in Google Calendar.",
+        );
+      }
       await http.request(c, {
         method: 'DELETE',
         path: `calendars/${encodeURIComponent(id)}`,

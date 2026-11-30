@@ -6,6 +6,370 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-11-30
+
+A production audit of the core runtime, every provider adapter, the calendar
+flows and the demo. Every fix landed with a test that failed first.
+
+**Upgrading from 1.x:** several fixes change what callers see. A call that used
+to succeed while doing the wrong thing may now fail with a clear error: for
+example a Vagaro update without a `range`, a Wix or Zenoti reschedule that also
+sets a status or title, or an Acuity booking that relied on implicit admin mode.
+Error codes for unmapped HTTP statuses, `withRetry`'s handling of creates and
+long `Retry-After` waits, Wix's OAuth grant and two id formats changed too. The
+`Changed` section lists them, and entries marked **BREAKING** need action.
+
+### Security
+
+- **Outlook and Microsoft Bookings: a forwarded `pageToken` could read another
+  mailbox.** The HTTP layer checked only that a followed link stayed on
+  `graph.microsoft.com`, so an app using app permissions that passed a
+  client's `pageToken` (or `syncToken`) through could be steered to
+  `users/{someone-else}/calendarView` or any other Graph collection with its
+  own token. A followed link must now address the same mailbox (or booking
+  business) and the same resource the call itself requests; anything else is
+  `INVALID_INPUT`. Real Graph `nextLink` / `deltaLink` spellings (`users('…')`,
+  encoded ids, `delta()`, `beta`) are still followed. A link that names the configured
+  mailbox by its directory object id (`users/{guid}/…`) instead of its UPN is
+  followed after one `GET users/{userId}?$select=id` per client confirms the id
+  (under application permissions that read needs `User.Read.All`; without it,
+  following such a link fails with `FORBIDDEN` and says so).
+- **BREAKING:** **Acuity: a booking with a `staffId` skipped Acuity's availability check.**
+  The adapter booked as an admin whenever a `staffId` was given, and Acuity
+  documents that admin bookings disable availability validation: an occupied
+  slot was booked anyway. The calendar is now chosen with `calendarID` as a
+  client booking, so Acuity refuses a taken slot, and that refusal is reported
+  as `CONFLICT` (Acuity sends it as a 400, which used to read as
+  `INVALID_INPUT`). Admin mode is opt-in with `providerOptions: { admin: true }`.
+- **An id of `..` addressed the parent resource.** Adapters build paths from ids
+  (`calendars/{calendar}/events/{id}`), `encodeURIComponent('..')` is still
+  `..`, and the URL parser resolves it away: `cancelBooking('..')` sent a
+  `DELETE` to the calendar rather than to an event. An app that passes an id
+  through from its own request could be steered that way. A relative request
+  path with a `.` or `..` segment (the `%2e` spellings included) is now refused
+  with `INVALID_INPUT`, before any credential is built or any request is sent.
+- **`withRetry` could double-book on most providers.** A create was retried
+  whenever an `idempotencyKey` was passed, but only Square, Outlook and Apple
+  forward the key; the rest ignore it. A create that timed out after it had
+  succeeded was therefore replayed, and booked twice, on exactly the providers
+  the README said were protected. `createBooking` is now retried only when the
+  adapter honours the key (`capabilities.idempotency`), and `enrollInClass`,
+  for which no provider accepts a key, never. `unsafeRetryCreates` still
+  overrides both.
+- **Provider ids were looked up through `Object.prototype`.** `constructor`,
+  `__proto__` or `toString` as a provider id passed `connectionFor`'s
+  unknown-provider check and surfaced as the wrong error, or as a raw
+  `TypeError` once a record was stored under it. Lookups in `connectionFor` and
+  the credential-schema helpers now read own properties only, and the helpers
+  answer for an unknown id (no kinds, no required fields, every key secret)
+  rather than throwing.
+- **A crafted CalDAV event could hang an update.** Re-timing an event read its
+  `TZID` with a pattern that backtracked exponentially on a `DTSTART`/`DTEND`
+  line with many parameters and no `TZID`: 30 parameters took 16 seconds, each
+  further one doubling it. The line comes from the server, so one stored event
+  could stall `updateBooking`. The parameters are now split, in linear time.
+- **Demo: Next.js 16.2.10 → 16.4.6.** The pinned version carried a critical
+  advisory set, including unauthenticated remote code execution through
+  `next/og` image responses (the demo's OpenGraph image uses it) and an
+  HttpOnly-cookie exposure. `npm audit --omit=dev` is now clean for the demo;
+  the library itself has no runtime dependencies. What remains is in the
+  Vitest 2 development toolchain only, and needs a major upgrade to clear.
+- **Demo: the server no longer follows a provider's redirect to another host.**
+  When the demo calls a provider on a visitor's behalf, it pinned the first
+  request to the provider's host but then followed any redirect, and the
+  runtime re-sends every header except `Authorization` and `Cookie`: a redirect
+  from a provider host would have carried a visitor's API key (several
+  providers send it in another header or the query string) to whoever it named.
+  Server-side calls now follow redirects only within the same origin (and
+  between iCloud's own hosts for Apple), and refuse any other before sending
+  anything. A refused redirect is reported as such (not as
+  a generic network error) and is not marked retryable.
+
+- **Demo: the explorer can no longer be framed.** It holds pasted provider
+  tokens in its form fields, and a page that framed it could steer a visitor's
+  clicks onto "Create booking" with their credentials loaded. Every route now
+  sends `Content-Security-Policy: frame-ancestors 'none'`, `X-Frame-Options:
+  DENY`, `X-Content-Type-Options: nosniff`, a referrer policy and a permissions
+  policy.
+
+### Changed
+
+- **BREAKING:** **HTTP statuses with no explicit mapping are no longer retried.** 408 is
+  `TIMEOUT` and 425 `RATE_LIMIT` (both retried); 501 is `UNSUPPORTED`; every
+  other 4xx is `INVALID_INPUT`; 5xx stays `UPSTREAM`. Before, all of them were a
+  retryable `UPSTREAM`, so a request that could never succeed was re-sent with
+  backoff (Wix's documented 428 on contact delete among them).
+- **BREAKING:** **`withRetry` no longer retries before the server's `Retry-After`.** A wait
+  longer than `maxDelayMs` is thrown as `RATE_LIMIT` with `retryAfterMs`, for
+  the caller to honour; it used to wait `maxDelayMs` and re-send inside the
+  server's window, extending the throttling.
+- **BREAKING:** **Wix OAuth uses the grant Wix documents.** `exchangeCode(instanceId)` posts
+  `client_credentials` with `instance_id` and gets a 4-hour token. Wix issues no
+  refresh token, so the instance id comes back as `refreshToken` and `refresh`
+  re-mints with it, which keeps `withAutoRefresh` and `connectionFor` working. A
+  stored legacy Wix refresh token will not renew: call `exchangeCode` once.
+- **BREAKING:** **Id formats.** Booker class ids are `<ClassInstanceID>@<start>` (bare ids are
+  still accepted within ±90 days); a waitlisted Mindbody enrolment is
+  `waitlist:<classId>:<clientId>`.
+- **Square `listCategories()` returns every category** across all pages, and
+  no `nextPageToken`.
+- **BREAKING:** **Calendly `listBookings({ customerId })` takes the invitee's email** (sent as
+  `invitee_email`); any other value is `INVALID_INPUT`.
+- **`typesVersions` in `package.json`** lets TypeScript projects on
+  `moduleResolution: node` resolve the subpath types
+  (`unibooking/adapters/*`, `/oauth/*`, …).
+- `tokenFetch` in `unibooking/oauth/core` resolves `{ res, text }` rather than a
+  `Response`: the body has to be read inside the timeout. It is an internal
+  helper of the OAuth clients, reachable only by deep import.
+- The package declares where to support it (`funding` in `package.json`, and
+  `.github/FUNDING.yml` for the repository's Sponsor button).
+
+### Fixed
+
+- **Booker `getBooking` reported `NOT_FOUND` when its 40-page search ran out**
+  on a busy location. It throws `UNSUPPORTED` saying the search was cut short.
+- **A Calendly reschedule could book twice under `withRetry`.** When the request
+  that creates the new booking lost its answer, the whole reschedule was re-run.
+  That case is now a non-retryable `CONFLICT` naming the original booking (which
+  is left uncancelled), so the caller can check before trying again.
+- **`withRetry` reported a failed cancel as done after an HTTP 408.** A 408 says
+  the server did nothing, so a 404 on the retry is now reported as `NOT_FOUND`;
+  only a failure that may have reached the server (no response, 5xx) lets a
+  later 404 count as success.
+- **Boulevard keeps booking if its schema has no `Location.tz`.** The timezone
+  lookup falls back to the caller's offset instead of failing the booking.
+- **`listBookings` ignored `staffId` and `customerId` on seven adapters**
+  (Microsoft Bookings, Calendly, Setmore, Zenoti, Vagaro, Booker and Bookeo),
+  returning everyone's bookings for "this customer's history". Each now applies them, server-side where the
+  provider can and on every page otherwise, keeping `nextPageToken`.
+- **Phone-only customers were created again on every booking** in Phorest, Wix,
+  Zenoti, Boulevard and Microsoft Bookings: the lookup ran only with an email.
+  They are looked up by phone now. Setmore reuses a customer only when the
+  match is verified (email or phone, else full name), where it used to take the
+  first customer with the same first name.
+- **Microsoft Bookings**
+  - Availability was an hour late for most of the year in any zone with
+    daylight saving: Graph labels times with a Windows display name, which fell
+    back to its fixed standard offset. Windows display names and ids now map to
+    IANA zones (the CLDR table), which also corrects two Windows ids that were
+    an hour off all year and nine that did not resolve at all.
+  - `createBooking` ignored `customer.id`, so Graph created a new customer for
+    every booking. It is sent as `customerId`, and read back.
+  - `customers.findOrCreate` dropped the phone, and created a duplicate when its
+    bounded scan ran out; it now throws `UNSUPPORTED` instead.
+  - `searchAvailability` ignored `serviceId`.
+- **Outlook**
+  - `cancelBooking` with a reason failed for an event the user does not
+    organise, or one with no attendees: Graph's `/cancel` is organizer-only. It
+    falls back to deleting the event there.
+  - A mailbox that `getSchedule` left out of its answer was treated as free.
+  - The `watchBookings` subscription resource was sent URL-escaped.
+- **Google**
+  - `deleteCalendar` let the primary calendar through under its email id, and
+    gave an opaque error for a calendar the user does not own. Both are refused
+    clearly before anything is sent; renaming a calendar the user does not own
+    sets the user's own name for it.
+- **Apple / CalDAV**
+  - Repeating events with a `TZID` were an hour off after a DST change on
+    servers that do not expand recurrences (the fallback stepped in UTC), and a
+    moved occurrence of such a series was listed twice. Expansion now follows
+    the zone's wall clock.
+  - Discovery falls back to `/.well-known/caldav` (RFC 6764), so a server's root
+    URL works as `baseUrl`.
+  - An occurrence of a repeating event with no duration could not be read,
+    updated or cancelled by its id.
+- **Acuity**
+  - `listBookings` returned the newest 100 appointments, newest first, and
+    silently dropped the rest. It pages oldest first now, with a
+    `nextPageToken`.
+  - Date windows were read in the caller's offset, missing the evening or
+    morning of the account's own day at the edges; classes were looked up by
+    UTC month and reported `NOT_FOUND` near a month end.
+  - A one-word name and enrolment `notes` (which Acuity drops outside admin
+    mode) are refused up front instead of failing upstream or vanishing.
+  - Basic auth encodes UTF-8.
+- **Boulevard**
+  - Bookings and reschedules used the caller's offset as the location's wall
+    clock: a UTC time booked a Pacific salon seven hours late. The location's
+    zone is now used, from the new `credentials.timezone` or read from
+    Boulevard once per call.
+  - Every real reschedule failed: Boulevard answers with one object where the
+    adapter expected a list.
+  - `findOrCreate` no longer invents a "Guest" surname, and `customers.get` is a
+    direct lookup instead of a capped walk that could miss a client.
+- **Booker**: business hours came back empty (Booker sends `/Date(...)/` times);
+  class lookups only saw ±90 days; paging stopped at the first short page; date
+  filters are sent in the `/Date(ms)/` form the API uses.
+- **Square**: a one-word rename kept the old surname; `customers.list` ignored
+  `phone` when `email` was also given; `categoryId` reads Square's current
+  `categories` / `reporting_category` fields rather than the deprecated
+  `category_id`.
+- **Mindbody**: `waitlistCapacity` reported the online-booking limit; cancelling
+  a waitlisted enrolment called the class-removal endpoint instead of the
+  waitlist's; enrolment `notes` were silently dropped (now refused).
+- **Calendly**: rescheduling an event with several invitees cancelled all of
+  them (now refused); a failed read after a reschedule's create made a retry
+  book twice; times were sent in the caller's offset instead of UTC.
+- **Zenoti**: cancelling one appointment cancelled every appointment and
+  purchase on its invoice. The invoice is now checked first and a shared one is
+  refused with `CONFLICT`; `comments` is always sent.
+- **Setmore**: availability asked for the wrong days when the range's offset
+  differed from its `timezone`, and was cut at Setmore's slot limit without a
+  word (now `slot_limit` is sent and a cut-off day is an error).
+- **Wix booking times were the business's local wall clock, not instants.**
+  Wix documents `bookedEntity.slot.startDate` / `endDate` as local time strings
+  read with `slot.timezone`; the adapter returned them as `range.start` /
+  `range.end`, so every Wix booking was off by the business's UTC offset, and
+  `listBookings` trimmed its window against the wrong times. Times now come from
+  the booking's UTC `startDate` / `endDate` (or the slot's time converted in its
+  zone), `range.timezone` carries the slot's zone, and course bookings map
+  instead of failing. When a booking or reschedule names a timezone, the slot
+  time is written as that zone's own wall clock with its offset, which is the
+  same instant whichever way Wix reads it; an unknown zone is `INVALID_INPUT`.
+- **BREAKING:** **Wix and Zenoti reschedules** refuse `title`, `description` and `location`,
+  which they would have dropped; Wix's later list pages send only the cursor,
+  as Wix requires, and its date filters are sent in UTC.
+- **`withRetry` reported a successful cancel as `NOT_FOUND`** when the first
+  attempt's response was lost and the retry found the booking gone.
+- **Refresh tokens**: two `withAutoRefresh` instances for one grant (e.g. two
+  concurrent `connectionFor` calls) both spent the refresh token, and a provider
+  that rotates them (Calendly) refused the second, so a healthy tenant looked
+  revoked; a failed `onRefresh` dropped a rotated token for good;
+  `connectionFor` wrote back a stale copy of the record over concurrent edits.
+  Within one process, a refresh is now shared by every instance of the grant,
+  and if its write fails the new tokens are handed to the next instance (for up
+  to an hour, or until they expire) instead of the retired refresh token being
+  spent again. `onRefresh` is retried up to three times within a call, so it may
+  run more than once with the same tokens and should be idempotent.
+- **By-id fallbacks reported `NOT_FOUND` for records past their 20-page walk.**
+  They throw `UNSUPPORTED` when the walk was cut short.
+- **Smaller**: a blank or non-string credential counted as present; a stale
+  `fields.accessToken` could win over the stored token; `addMinutes` dropped
+  fractional seconds; the dot-segment guard missed segments wrapped in spaces or
+  control characters; an unread `parse: 'none'` response body held its socket.
+- **`timeoutMs` did not cover the response body.** The timer was cleared as
+  soon as the headers arrived, so a response whose body then stalled was
+  awaited for ever, and a connection dropped mid-body escaped as a raw
+  `TypeError` that `withRetry` could not retry. The timeout now runs until the
+  body has been read: a stalled body is `TIMEOUT`, a broken one `NETWORK`. The
+  same holds for OAuth token requests.
+- **`timeoutMs: Infinity` aborted every request.** `setTimeout` reads
+  `Infinity`, `NaN` and anything above 2^31−1 as about 1ms. `0`, a negative
+  number, `NaN` and `Infinity` now mean no timeout, and larger values are
+  clamped.
+- **Wall-clock times inside a DST change resolved differently by hemisphere.**
+  `localToInstant` (CalDAV `TZID` times, Microsoft Graph, Mindbody, Booker,
+  Setmore, Wix) read a time that does not exist with the offset after the gap
+  in zones west of UTC, and a time that happens twice as its second occurrence
+  in zones east of it. Both now follow RFC 5545 §3.3.5, as `zonedToInstant`
+  already did: the offset before a gap, the first occurrence of an overlap.
+  Only times inside a transition hour change.
+- **An instant with milliseconds produced a fractional offset.**
+  `zoneOffsetMinutes` returned 329.99 rather than 330 for `…:00.500Z` in
+  Asia/Kolkata, which formatted as `+05:29.99…` and reached Mindbody, Wix and
+  Booker requests as a malformed time.
+- **Impossible dates were accepted.** `isInstant` and `assertValidRange` let
+  `2026-02-31T10:00:00Z` through, because `Date.parse` rolls it over into March,
+  so a booking silently landed on another day. A day that does not exist in its
+  month is now rejected.
+- **`verifyWixWebhook` threw on a body that was not a string.** It returns
+  `null`, as it does for a malformed token and as the other verifiers do.
+- **Google: a throttled account was reported as disconnected.** Google Calendar
+  signals rate limits as HTTP 403 with reason `rateLimitExceeded`,
+  `userRateLimitExceeded` or `quotaExceeded`. Those mapped to `FORBIDDEN`, which
+  `withRetry` never retries and which `checkConnection` reads as a dead
+  connection: a healthy, busy account came back `{ ok: false }` and a consumer
+  following the README would have disconnected it. They are now `RATE_LIMIT`, so
+  retries back off and `checkConnection` throws rather than passing a verdict.
+  A real permission 403 is unchanged.
+- **Google `listBookings({ status: 'cancelled' })` always returned nothing.**
+  Google leaves cancelled events out unless asked, so the filter had nothing to
+  match. The query now sends `showDeleted` for that status; a cancelled entry
+  Google returns with no times is skipped.
+- **Google `createCalendar` / `updateCalendar` rejected a bad colour after the
+  write.** The colour was checked once the calendar had been created or renamed,
+  so the caller got `INVALID_INPUT` for a change that had happened, and a retry
+  made a second calendar. It is checked before any request.
+- **Outlook availability treated an unreadable mailbox as free.** `getSchedule`
+  marks a mailbox it could not read with an `error` and no items; only the first
+  entry was read and the error ignored, so the whole window came back bookable.
+  That is now `UPSTREAM`, and with several `schedules` a slot is free only when
+  it is free in all of them.
+- **Apple / CalDAV: credentials outside Latin-1 threw, and accented ones were
+  rejected.** Basic auth was built with `btoa` on the raw string, which throws
+  above U+00FF and sends Latin-1 instead of UTF-8 below it. It now encodes the
+  UTF-8 bytes (the helper Phorest already used, now shared).
+- **Apple / CalDAV: a long-running series vanished from `listBookings`** on a
+  server that does not expand recurrences. The fallback counted its 1000
+  candidates from `DTSTART`, so a daily event older than about three years
+  expanded to nothing. It now starts at the window, with `COUNT` still counted
+  from `DTSTART`. On the same servers an override outside the window is no
+  longer returned, and a rescheduled occurrence is listed once (it appeared at
+  both its old and new time).
+- **Apple / CalDAV: an updated event ended with a blank line.**
+- **Square `checkConnection` answered `ok` for a location the token cannot
+  reach.** When `locationId` was not among the account's locations the probe
+  fell back to the first one and reported it, hiding the one failure the check
+  exists to find: every booking call is scoped to `locationId` and would fail.
+  It now returns `{ ok: false, reason: 'NOT_FOUND' }` naming the location.
+- **Square: a retried create for a name-only customer was refused.** A customer
+  with no email or phone was created under a random key, so a retry carrying
+  the caller's `idempotencyKey` made a second customer and replayed the booking
+  key with a different `customer_id`, which Square rejects as a reused key: an
+  error for a booking that already existed, and two orphan customers. The
+  customer key is now derived from the request's `idempotencyKey` when there is
+  one. Two walk-ins of the same name are still kept apart.
+- **Wix: an unknown booking id was a retryable `UPSTREAM`.** `cancelBooking` and
+  `updateBooking` now throw `NOT_FOUND`, as `getBooking` does, so `withRetry` no
+  longer re-runs a lookup that cannot succeed.
+- **Wix `listBookings` returned a booking starting exactly at `range.end`.** The
+  range is half-open everywhere else, so that booking appeared in two adjacent
+  windows. It now belongs only to the window it starts in.
+- **BREAKING:** **Wix and Zenoti `updateBooking` dropped `status` when `range` was given.**
+  `updateBooking(id, { range, status: 'cancelled' })` rescheduled a booking the
+  caller asked to cancel and reported success. The pair is now refused with
+  `INVALID_INPUT` before anything is sent; reschedule and cancel are two calls.
+- **Zenoti `listBookings` could ask for eight days.** The 7-day cap was checked
+  on the span between the two instants, but the request is made of whole dates
+  with an exclusive end, so seven days starting at 10:00 touched eight dates.
+  The cap is now applied to the dates actually sent.
+- **Vagaro `updateBooking` without a `range` moved the appointment.** Vagaro
+  returns times in UTC and expects business-local time on writes, and
+  `startTime` is required on every update, so a title-, note- or staff-only
+  update wrote the UTC time back as local and shifted the appointment by the
+  location's offset. **BREAKING** for those calls: an update without a `range`
+  (or a `providerOptions.startTime`) is now refused with `INVALID_INPUT`, since
+  the adapter cannot know the location's offset.
+- **Demo: a blip at the token endpoint signed the user out of My Calendar.**
+  Every failed token refresh was treated as a revoked grant, so a timeout, rate
+  limit or 5xx from Google's or Microsoft's token endpoint cleared the session.
+  Only a refusal does now; a transient failure is reported as itself and the
+  session survives it.
+- **Demo: a session outlived its OAuth app and got stuck.** After "Change
+  setup" (or a redeploy without the env vars) every call from an existing
+  session failed with `Google sign-in is not configured`, and the session was
+  never cleared. A token that has not expired now keeps working, and a refresh
+  the removed app can no longer do asks the user to reconnect.
+- **Demo: words run together in 18 places.** Next's compiler drops the leading
+  space of a JSX text node that spans several lines and contains an HTML entity,
+  so the real build read "Saved on this device.These credentials…". Those spaces
+  are now written as `{' '}`, and a test checks the source for the pattern,
+  because the unit tests compile JSX differently and could not see it.
+- **Demo: a write button came back to life mid-request.** One shared "loading"
+  value meant a call in another tab re-enabled Create while the create was in
+  flight, and a second click booked twice. In-flight state is now tracked per
+  section. An answer that arrives after the provider was switched is also
+  dropped rather than shown under the new provider's heading.
+- **Demo: a saved credential that is not a string no longer breaks provider
+  selection.**
+- **Demo: Create Booking can send a customer phone and provider options.** With
+  Acuity no longer booking as an admin by default, the form needed a way to opt
+  in: the new Advanced box takes `providerOptions` as JSON (`{"admin": true}`),
+  and the phone field reaches providers that match or require it.
+
+## [1.0.0] - 2026-09-28
+
+
 ### Added
 
 - **Client records: `customers.list / get / create / update / delete`.** Each

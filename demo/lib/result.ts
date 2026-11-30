@@ -37,15 +37,23 @@ export type Connection = {
 /** Normalize any thrown value into an ActionResult error. */
 export function serializeError(e: unknown): ActionResult {
   if (isUnibookingError(e)) {
+    // A request that never completed names only its path ("network error: GET
+    // …"); the reason is on `cause`. Surface it, since the visitor otherwise
+    // cannot tell a refused redirect from a dropped connection. Neither carries
+    // a credential: fetch failures and the redirect guard name hosts, not keys.
+    const cause = e.cause instanceof Error ? e.cause : undefined;
+    const refused = cause?.name === 'RedirectRefusedError';
     return {
       ok: false,
       error: {
         code: e.code,
-        message: e.message,
+        message:
+          e.code === 'NETWORK' && cause?.message ? `${e.message} (${cause.message})` : e.message,
         httpStatus: e.httpStatus,
         provider: e.provider,
         providerCode: e.providerCode,
-        retryable: isRetryable(e.code),
+        // A refused redirect is refused every time.
+        retryable: refused ? false : isRetryable(e.code),
       },
     };
   }

@@ -27,7 +27,15 @@ import {
   wallClockIn,
 } from '../time';
 import { assertSlotRules, computeSlots, slotRulesOf, type BusyInterval } from '../availability';
-import { graphDateTime, graphToInstant, nextLinkFrom, parseGraphError, PREFER_UTC } from '../graph';
+import {
+  followGraphLinkResolving,
+  graphDateTime,
+  graphToInstant,
+  nextLinkFrom,
+  parseGraphError,
+  PREFER_UTC,
+} from '../graph';
+import type { HttpContext } from '../http';
 
 /**
  * Outlook / Microsoft 365 calendars via Microsoft Graph. A plain calendar (no
@@ -64,26 +72,77 @@ function scope(c: OutlookCredentials): string {
   return c.calendarId ? `${who(c)}/calendars/${encodeURIComponent(c.calendarId)}` : who(c);
 }
 
+/** `who` as raw (unescaped) path segments. */
+function mailboxSegments(c: OutlookCredentials): string[] {
+  return c.userId ? ['users', c.userId] : ['me'];
+}
+
+/** `scope` as raw (unescaped) path segments. */
+function scopeSegments(c: OutlookCredentials): string[] {
+  return c.calendarId ? [...mailboxSegments(c), 'calendars', c.calendarId] : mailboxSegments(c);
+}
+
 /** Event requests: UTC times + immutable ids (the shared Graph default), plus
  *  plain-text bodies so `description` never carries Outlook's HTML wrapper. */
 const PREFER = { prefer: `${PREFER_UTC.prefer}, outlook.body-content-type="text"` };
 
 /** A pageToken is the full @odata.nextLink from a previous page; follow it
- *  verbatim so any Graph paging param ($skiptoken or $skip) is preserved. */
-function followLink(pageToken: string | undefined): string | undefined {
-  if (pageToken === undefined) return undefined;
-  if (/^https?:\/\//i.test(pageToken)) return pageToken;
-  // A non-URL token used to be forwarded as `$skiptoken`. Graph pages
-  // calendarView with `$skip`, silently ignores unrecognized query params,
-  // and its docs say never to extract a paging token and reuse it, so
-  // that path returned page 1 forever and the caller looped indefinitely.
-  throw new UnibookingError({
-    provider: 'outlook',
-    code: 'INVALID_INPUT',
-    message:
-      'pageToken must be the full @odata.nextLink URL from a previous page; ' +
-      'Graph paging tokens cannot be reconstructed',
-  });
+ *  verbatim so any Graph paging param ($skiptoken or $skip) is preserved.
+ *  A non-URL token used to be forwarded as `$skiptoken`. Graph pages
+ *  calendarView with `$skip`, silently ignores unrecognized query params, and
+ *  its docs say never to extract a paging token and reuse it, so that path
+ *  returned page 1 forever and the caller looped indefinitely. The link must
+ *  also address `resource` (raw segments, starting with `mailboxSegments`),
+ *  the very resource the call reads: under app permissions a forwarded token
+ *  could otherwise read any mailbox.
+ *
+ *  A link may name a `userId` mailbox by its object id instead of the UPN the
+ *  request used (`users/{guid}/...` for `users/jane@contoso.com/...`). That
+ *  one difference is settled by `objectId`, which looks the configured user's
+ *  id up; nothing else is, and a `me` client has no such alias. */
+function followLink(
+  c: OutlookCredentials,
+  link: string,
+  resource: string[],
+  objectId: (c: OutlookCredentials, userId: string) => Promise<string>,
+): Promise<string> {
+  const userId = c.userId;
+  return followGraphLinkResolving(
+    'outlook',
+    link,
+    resource,
+    userId ? { index: 1, objectId: () => objectId(c, userId) } : undefined,
+  );
+}
+
+/** The `userId` mailbox's directory object id (`GET users/{userId}?$select=id`).
+ *  Under application permissions that read needs `User.Read.All` (the same
+ *  read `checkConnection` makes), which `Calendars.*` alone does not grant, so
+ *  a failure says what the lookup was for. Its code is kept: a 403 is a
+ *  permission problem and a 429 or 5xx stays retryable, not a bad token. */
+async function lookupObjectId(
+  http: HttpContext<OutlookCredentials>,
+  c: OutlookCredentials,
+): Promise<string> {
+  try {
+    const res = await http.request(c, { path: who(c), query: { $select: 'id' } });
+    return reqString(res?.id, 'outlook', 'user.id');
+  } catch (e) {
+    if (!isUnibookingError(e)) throw e;
+    throw new UnibookingError({
+      provider: 'outlook',
+      code: e.code,
+      message:
+        `the @odata.nextLink/deltaLink names the mailbox by object id; checking that it is ` +
+        `${c.userId}'s needs GET users/{userId}?$select=id (application ` +
+        `permission User.Read.All), which failed: ${e.message.replace(/^\[[^\]]*\] [A-Z_]+: /, '')}`,
+      ...(e.httpStatus !== undefined ? { httpStatus: e.httpStatus } : {}),
+      ...(e.providerCode !== undefined ? { providerCode: e.providerCode } : {}),
+      ...(e.retryAfterMs !== undefined ? { retryAfterMs: e.retryAfterMs } : {}),
+      ...(e.requestId !== undefined ? { requestId: e.requestId } : {}),
+      cause: e,
+    });
+  }
 }
 
 /** The calendar date of an all-day event boundary. Graph converts event times
@@ -373,425 +432,515 @@ export const outlook = defineAdapter<OutlookCredentials>({
   auth: (c) => ({ headers: { authorization: `Bearer ${c.accessToken}` } }),
   requestIdHeader: 'request-id',
   parseError: parseGraphError,
-  build: (http, env) => ({
-    async checkConnection() {
-      const c = await http.resolve();
-      return probeConnection('outlook', async () => {
-        // Probe the same principal the adapter reads calendars for, so a token
-        // scoped to a different mailbox reports dead rather than falsely healthy.
-        const res = await http.request(c, { path: who(c) });
-        const email = res?.mail ?? res?.userPrincipalName;
-        return {
-          account: {
-            ...(res?.id ? { id: String(res.id) } : {}),
-            ...(res?.displayName ? { name: String(res.displayName) } : {}),
-            ...(email ? { email: String(email) } : {}),
-          },
-          raw: res,
-        };
+  build: (http, env) => {
+    // The configured mailbox's object id, for links that name it that way.
+    // Looked up at most once per client and `userId` (a credentials function
+    // may change `userId` between calls, and one user's id never answers for
+    // another). It lives in this closure, never module-wide, so it cannot
+    // cross clients, tenants or credentials. A failed lookup is not kept.
+    let mailboxId: { userId: string; id: Promise<string> } | undefined;
+    const objectId = (c: OutlookCredentials, userId: string): Promise<string> => {
+      if (mailboxId?.userId === userId) return mailboxId.id;
+      const entry = { userId, id: lookupObjectId(http, c) };
+      mailboxId = entry;
+      entry.id.catch(() => {
+        if (mailboxId === entry) mailboxId = undefined;
       });
-    },
-    async createBooking(input) {
-      assertValidRange(input.range, 'outlook');
-      const c = await http.resolve();
-      const res = await http.request(c, {
-        method: 'POST',
-        path: `${scope(c)}/events`,
-        headers: PREFER,
-        body: {
-          subject: input.title,
-          ...outlookTimes(input.range, input.allDay, false),
-          ...textFields(input),
-          ...(input.customer?.email
-            ? {
-                attendees: [
-                  {
-                    emailAddress: {
-                      address: input.customer.email,
-                      ...(input.customer.name ? { name: input.customer.name } : {}),
-                    },
-                    type: 'required',
-                  },
-                ],
-              }
-            : {}),
-          ...(input.idempotencyKey ? { transactionId: input.idempotencyKey } : {}),
-          ...input.providerOptions,
-        },
-      });
-      return toBooking(res);
-    },
+      return entry.id;
+    };
 
-    async getBooking(id) {
-      const c = await http.resolve();
-      const res = await http.request(c, {
-        path: `${scope(c)}/events/${encodeURIComponent(id)}`,
-        headers: PREFER,
-      });
-      return toBooking(res);
-    },
-
-    async updateBooking(id, input) {
-      if (input.range) assertValidRange(input.range, 'outlook');
-      assertAllDayInput(input, 'outlook');
-      if (input.status === 'cancelled') {
-        throw new UnibookingError({
-          provider: 'outlook',
-          code: 'INVALID_INPUT',
-          message: 'To cancel an Outlook event use cancelBooking(); PATCH cannot set isCancelled.',
-        });
-      }
-      const c = await http.resolve();
-      // Graph has no free-form status, but `showAs` models tentative vs busy.
-      const showAs =
-        input.status === 'pending'
-          ? 'tentative'
-          : input.status === 'confirmed'
-            ? 'busy'
-            : undefined;
-      const res = await http.request(c, {
-        method: 'PATCH',
-        path: `${scope(c)}/events/${encodeURIComponent(id)}`,
-        headers: { ...PREFER, ...ifMatch(input.ifVersion) },
-        body: {
-          ...(input.title !== undefined ? { subject: input.title } : {}),
-          ...(input.range ? outlookTimes(input.range, input.allDay, true) : {}),
-          ...textFields(input),
-          ...(showAs ? { showAs } : {}),
-          ...input.providerOptions,
-        },
-      });
-      return toBooking(res);
-    },
-
-    async cancelBooking(id, options) {
-      const c = await http.resolve();
-      // NOTE: `notify: false` is not honorable for organizer-owned meetings.
-      // Graph documents that deleting an event on the organizer's calendar
-      // "sends a cancellation message to the meeting attendees", so DELETE is
-      // only silent for events with no attendees. Since createBooking attaches
-      // an attendee whenever customer.email is set, most bookings we create will
-      // notify on cancel regardless of this flag.
-      if (options?.notify === true || options?.reason !== undefined) {
-        // The cancel action documents no If-Match, so a version guard is
-        // checked by reading the event first. A change landing between the
-        // read and the cancel is not caught; DELETE below is fully guarded.
-        if (options.ifVersion !== undefined) {
-          const current = await http.request(c, {
-            path: `${scope(c)}/events/${encodeURIComponent(id)}`,
-            headers: PREFER,
-            query: { $select: 'id' },
-          });
-          if (current?.['@odata.etag'] !== options.ifVersion) {
-            throw new UnibookingError({
-              provider: 'outlook',
-              code: 'CONFLICT',
-              message: 'the event changed since it was read (ifVersion no longer matches)',
-            });
-          }
-        }
-        await http.request(c, {
-          method: 'POST',
-          path: `${scope(c)}/events/${encodeURIComponent(id)}/cancel`,
-          body: { ...(options.reason !== undefined ? { comment: options.reason } : {}) },
-          parse: 'none',
-        });
-        return;
-      }
-      await http.request(c, {
-        method: 'DELETE',
-        path: `${scope(c)}/events/${encodeURIComponent(id)}`,
-        headers: ifMatch(options?.ifVersion),
-        parse: 'none',
-      });
-    },
-
-    async listBookings(query) {
-      assertValidRange(query.range, 'outlook');
-      const c = await http.resolve();
-      const follow = followLink(query.pageToken);
-      if (query.limit !== undefined && (query.limit < 1 || query.limit > 1000)) {
-        // calendarView documents $top as min 1, max 1000.
-        throw new UnibookingError({
-          provider: 'outlook',
-          code: 'INVALID_INPUT',
-          message: `limit must be between 1 and 1000 (got ${query.limit})`,
-        });
-      }
-      const res = follow
-        ? await http.request(c, { path: follow, headers: PREFER })
-        : await http.request(c, {
-            path: `${scope(c)}/calendarView`,
-            headers: PREFER,
-            query: {
-              startDateTime: query.range.start,
-              endDateTime: query.range.end,
-              $top: query.limit ?? 50,
-              $orderby: 'start/dateTime',
+    return {
+      async checkConnection() {
+        const c = await http.resolve();
+        return probeConnection('outlook', async () => {
+          // Probe the same principal the adapter reads calendars for, so a token
+          // scoped to a different mailbox reports dead rather than falsely healthy.
+          const res = await http.request(c, { path: who(c) });
+          const email = res?.mail ?? res?.userPrincipalName;
+          return {
+            account: {
+              ...(res?.id ? { id: String(res.id) } : {}),
+              ...(res?.displayName ? { name: String(res.displayName) } : {}),
+              ...(email ? { email: String(email) } : {}),
             },
-          });
-      const bookings = asArray(res?.value, 'outlook', 'calendarView.value').map(toBooking);
-      const next = nextLinkFrom(res);
-      return { bookings, ...(next !== undefined ? { nextPageToken: next } : {}) };
-    },
-
-    /**
-     * Incremental sync via calendarView delta. The token is the full
-     * `@odata.deltaLink` (and a page token the `@odata.nextLink`), followed
-     * verbatim as Graph requires. Graph v1.0 documents delta for the user's
-     * default calendar only, so a client pinned to a `calendarId` cannot sync.
-     * The window (`range`) is required on the first round and kept for every
-     * later one. Removed events, and events that left the window, arrive as
-     * deletes. An expired token (410) is `fullSyncRequired`.
-     */
-    async syncBookings(query = {}) {
-      if (query.range) assertValidRange(query.range, 'outlook');
-      const follow = followLink(query.pageToken ?? query.syncToken);
-      if (!follow && !query.range) {
-        throw new UnibookingError({
-          provider: 'outlook',
-          code: 'INVALID_INPUT',
-          message: 'the first Outlook sync needs a range: calendarView delta tracks one window',
+            raw: res,
+          };
         });
-      }
-      const c = await http.resolve();
-      if (c.calendarId) {
-        return unsupported(
-          'outlook',
-          'syncBookings on a specific calendarId (Graph v1.0 delta covers the default calendar only)',
-        );
-      }
-      let res: any;
-      try {
-        res = follow
-          ? await http.request(c, { path: follow, headers: PREFER_DELTA })
-          : await http.request(c, {
-              path: `${who(c)}/calendarView/delta`,
-              headers: PREFER_DELTA,
-              query: { startDateTime: query.range!.start, endDateTime: query.range!.end },
-            });
-      } catch (e) {
-        if (
-          isUnibookingError(e) &&
-          (e.httpStatus === 410 ||
-            (e.providerCode !== undefined && RESYNC_CODES.has(e.providerCode)))
-        ) {
-          return { changes: [], fullSyncRequired: true };
-        }
-        throw e;
-      }
-      const changes: BookingChange[] = asArray(res?.value, 'outlook', 'delta.value').map(
-        (item: any): BookingChange =>
-          item && typeof item === 'object' && '@removed' in item
-            ? { type: 'delete', id: reqString(item.id, 'outlook', 'delta.id') }
-            : { type: 'upsert', booking: toBooking(item) },
-      );
-      const next = nextLinkFrom(res);
-      const delta =
-        typeof res?.['@odata.deltaLink'] === 'string' && res['@odata.deltaLink']
-          ? res['@odata.deltaLink']
-          : undefined;
-      return {
-        changes,
-        ...(next !== undefined ? { nextPageToken: next } : {}),
-        ...(delta !== undefined ? { syncToken: delta } : {}),
-      };
-    },
-
-    /** A Graph subscription to the calendar's events. Graph validates
-     *  `input.address` synchronously while creating it: the endpoint must
-     *  already answer the `validationToken` handshake (see
-     *  `graphValidationToken` in `unibooking/webhooks/outlook`). */
-    async watchBookings(input) {
-      assertWatchInput(input);
-      const c = await http.resolve();
-      const res = await http.request(c, {
-        method: 'POST',
-        path: 'subscriptions',
-        body: {
-          changeType: 'created,updated,deleted',
-          notificationUrl: input.address,
-          resource: `${scope(c)}/events`,
-          expirationDateTime: subscriptionExpiry(env.now(), input.ttlSeconds),
-          clientState: input.token,
-          ...(input.lifecycleAddress ? { lifecycleNotificationUrl: input.lifecycleAddress } : {}),
-        },
-      });
-      return toWatch(res);
-    },
-
-    async renewWatch(watch, input) {
-      assertWatchInput(input);
-      const c = await http.resolve();
-      const res = await http.request(c, {
-        method: 'PATCH',
-        path: `subscriptions/${encodeURIComponent(watch.id)}`,
-        body: { expirationDateTime: subscriptionExpiry(env.now(), input.ttlSeconds) },
-      });
-      return toWatch(res);
-    },
-
-    async stopWatch(watch) {
-      const c = await http.resolve();
-      try {
-        await http.request(c, {
-          method: 'DELETE',
-          path: `subscriptions/${encodeURIComponent(watch.id)}`,
-          parse: 'none',
-        });
-      } catch (e) {
-        // Already expired or deleted: the state the caller asked for.
-        if (isUnibookingError(e) && e.code === 'NOT_FOUND') return;
-        throw e;
-      }
-    },
-
-    // Graph calendars have a name and a named colour (`providerOptions.color`,
-    // e.g. 'lightBlue'); `hexColor` is read-only, and there is no per-calendar
-    // zone or description, so those inputs have nowhere to go.
-    async createCalendar(input) {
-      if (!input.name?.trim()) {
-        throw new UnibookingError({
-          provider: 'outlook',
-          code: 'INVALID_INPUT',
-          message: 'createCalendar requires a name',
-        });
-      }
-      const c = await http.resolve();
-      const res = await http.request(c, {
-        method: 'POST',
-        path: `${who(c)}/calendars`,
-        body: { name: input.name.trim(), ...input.providerOptions },
-      });
-      return toCalendar(res);
-    },
-
-    async updateCalendar(id, input) {
-      const c = await http.resolve();
-      const path = `${who(c)}/calendars/${encodeURIComponent(id)}`;
-      const body = {
-        ...(input.name !== undefined ? { name: input.name } : {}),
-        ...input.providerOptions,
-      };
-      const res =
-        Object.keys(body).length > 0
-          ? await http.request(c, { method: 'PATCH', path, body })
-          : await http.request(c, { path });
-      return toCalendar(res);
-    },
-
-    async deleteCalendar(id) {
-      const c = await http.resolve();
-      const path = `${who(c)}/calendars/${encodeURIComponent(id)}`;
-      // Graph refuses to delete the default calendar; say so before trying.
-      const cal = await http.request(c, { path });
-      if (cal?.isDefaultCalendar === true) {
-        throw new UnibookingError({
-          provider: 'outlook',
-          code: 'INVALID_INPUT',
-          message: "The default calendar can't be deleted",
-        });
-      }
-      await http.request(c, { method: 'DELETE', path, parse: 'none' });
-    },
-
-    async listCalendars(query) {
-      const c = await http.resolve();
-      const follow = followLink(query?.pageToken);
-      const res = follow
-        ? await http.request(c, { path: follow })
-        : await http.request(c, {
-            path: `${who(c)}/calendars`,
-            query: { $top: query?.limit },
-          });
-      const calendars = asArray(res?.value, 'outlook', 'calendars.value').map(toCalendar);
-      const next = nextLinkFrom(res);
-      return { calendars, ...(next !== undefined ? { nextPageToken: next } : {}) };
-    },
-
-    async searchAvailability(query): Promise<AvailabilitySlot[]> {
-      assertValidRange(query.range, 'outlook');
-      // getSchedule returns busy blocks only, so a slot size is required to
-      // derive free slots; it also doubles as the availabilityViewInterval.
-      if (typeof query.durationMinutes !== 'number' || query.durationMinutes <= 0) {
-        throw new UnibookingError({
-          provider: 'outlook',
-          code: 'INVALID_INPUT',
-          message:
-            'Outlook exposes busy time only; pass a positive durationMinutes to size each slot',
-        });
-      }
-      assertSlotRules(query, 'outlook');
-      const durationMinutes = query.durationMinutes;
-      const c = await http.resolve();
-      const schedules = requestedSchedules(query.providerOptions);
-      const toBusy = (items: any[]): BusyInterval[] =>
-        items.flatMap((it: any): BusyInterval[] => {
-          const start = graphToInstant(it?.start);
-          const end = graphToInstant(it?.end);
-          return start !== undefined && end !== undefined ? [{ start, end }] : [];
-        });
-
-      let busy: BusyInterval[];
-      if (schedules) {
-        // getSchedule lives under the mailbox calendar, never a specific
-        // calendarId, so target `${who}/calendar` rather than `scope(c)`.
-        // Microsoft documents it as unavailable to personal accounts.
+      },
+      async createBooking(input) {
+        assertValidRange(input.range, 'outlook');
+        const c = await http.resolve();
         const res = await http.request(c, {
           method: 'POST',
-          path: `${who(c)}/calendar/getSchedule`,
-          headers: PREFER_UTC,
+          path: `${scope(c)}/events`,
+          headers: PREFER,
           body: {
-            schedules,
-            startTime: graphDateTime(query.range.start),
-            endTime: graphDateTime(query.range.end),
-            availabilityViewInterval: viewInterval(durationMinutes),
+            subject: input.title,
+            ...outlookTimes(input.range, input.allDay, false),
+            ...textFields(input),
+            ...(input.customer?.email
+              ? {
+                  attendees: [
+                    {
+                      emailAddress: {
+                        address: input.customer.email,
+                        ...(input.customer.name ? { name: input.customer.name } : {}),
+                      },
+                      type: 'required',
+                    },
+                  ],
+                }
+              : {}),
+            ...(input.idempotencyKey ? { transactionId: input.idempotencyKey } : {}),
+            ...input.providerOptions,
           },
         });
-        const first = asArray(res?.value, 'outlook', 'getSchedule.value')[0];
-        const items = asArray(first?.scheduleItems, 'outlook', 'getSchedule.scheduleItems');
-        // Everything that is NOT 'free' (busy/tentative/oof/workingElsewhere/
-        // unknown) blocks a booking; drop items whose Graph times don't convert.
-        busy = toBusy(items.filter((it: any) => it?.status !== 'free'));
-      } else {
-        // The target calendar's own events, recurrences expanded. This is the
-        // path every account type supports, and the only one that can honour
-        // `calendarId`: getSchedule answers for a whole mailbox.
-        const events: any[] = [];
-        let next: string | undefined;
-        for (let page = 0; ; page++) {
-          if (page === MAX_BUSY_PAGES) {
+        return toBooking(res);
+      },
+
+      async getBooking(id) {
+        const c = await http.resolve();
+        const res = await http.request(c, {
+          path: `${scope(c)}/events/${encodeURIComponent(id)}`,
+          headers: PREFER,
+        });
+        return toBooking(res);
+      },
+
+      async updateBooking(id, input) {
+        if (input.range) assertValidRange(input.range, 'outlook');
+        assertAllDayInput(input, 'outlook');
+        if (input.status === 'cancelled') {
+          throw new UnibookingError({
+            provider: 'outlook',
+            code: 'INVALID_INPUT',
+            message:
+              'To cancel an Outlook event use cancelBooking(); PATCH cannot set isCancelled.',
+          });
+        }
+        const c = await http.resolve();
+        // Graph has no free-form status, but `showAs` models tentative vs busy.
+        const showAs =
+          input.status === 'pending'
+            ? 'tentative'
+            : input.status === 'confirmed'
+              ? 'busy'
+              : undefined;
+        const res = await http.request(c, {
+          method: 'PATCH',
+          path: `${scope(c)}/events/${encodeURIComponent(id)}`,
+          headers: { ...PREFER, ...ifMatch(input.ifVersion) },
+          body: {
+            ...(input.title !== undefined ? { subject: input.title } : {}),
+            ...(input.range ? outlookTimes(input.range, input.allDay, true) : {}),
+            ...textFields(input),
+            ...(showAs ? { showAs } : {}),
+            ...input.providerOptions,
+          },
+        });
+        return toBooking(res);
+      },
+
+      async cancelBooking(id, options) {
+        const c = await http.resolve();
+        // NOTE: `notify: false` is not honorable for organizer-owned meetings.
+        // Graph documents that deleting an event on the organizer's calendar
+        // "sends a cancellation message to the meeting attendees", so DELETE is
+        // only silent for events with no attendees. Since createBooking attaches
+        // an attendee whenever customer.email is set, most bookings we create will
+        // notify on cancel regardless of this flag. `reason`/`notify: true` use
+        // the cancel action, which carries the message; on an event the user
+        // attends but does not organise, or one without attendees, there is no
+        // message to send and the event is deleted instead.
+        if (options?.notify === true || options?.reason !== undefined) {
+          // The cancel action documents no If-Match, so a version guard is
+          // checked by reading the event first. A change landing between the
+          // read and the cancel is not caught; DELETE below is fully guarded.
+          if (options.ifVersion !== undefined) {
+            const current = await http.request(c, {
+              path: `${scope(c)}/events/${encodeURIComponent(id)}`,
+              headers: PREFER,
+              query: { $select: 'id' },
+            });
+            if (current?.['@odata.etag'] !== options.ifVersion) {
+              throw new UnibookingError({
+                provider: 'outlook',
+                code: 'CONFLICT',
+                message: 'the event changed since it was read (ifVersion no longer matches)',
+              });
+            }
+          }
+          try {
+            await http.request(c, {
+              method: 'POST',
+              path: `${scope(c)}/events/${encodeURIComponent(id)}/cancel`,
+              body: { ...(options.reason !== undefined ? { comment: options.reason } : {}) },
+              parse: 'none',
+            });
+            return;
+          } catch (e) {
+            // Graph documents `cancel` as organizer-only ("An attendee calling
+            // this action gets an error (HTTP 400 Bad Request)"), and an event
+            // without attendees has no one to send the message to. For those,
+            // DELETE below is the cancel there is. Re-read to tell them from a
+            // 400 for any other reason, which is reported: deleting a meeting
+            // the user organises would notify its attendees without the message.
+            if (!(isUnibookingError(e) && e.httpStatus === 400)) throw e;
+            const event = await http.request(c, {
+              path: `${scope(c)}/events/${encodeURIComponent(id)}`,
+              headers: PREFER,
+              query: { $select: 'isOrganizer,attendees' },
+            });
+            const attendees = Array.isArray(event?.attendees) ? event.attendees.length : 0;
+            if (event?.isOrganizer === true && attendees > 0) throw e;
+          }
+        }
+        await http.request(c, {
+          method: 'DELETE',
+          path: `${scope(c)}/events/${encodeURIComponent(id)}`,
+          headers: ifMatch(options?.ifVersion),
+          parse: 'none',
+        });
+      },
+
+      async listBookings(query) {
+        assertValidRange(query.range, 'outlook');
+        const c = await http.resolve();
+        if (query.limit !== undefined && (query.limit < 1 || query.limit > 1000)) {
+          // calendarView documents $top as min 1, max 1000.
+          throw new UnibookingError({
+            provider: 'outlook',
+            code: 'INVALID_INPUT',
+            message: `limit must be between 1 and 1000 (got ${query.limit})`,
+          });
+        }
+        const follow =
+          query.pageToken === undefined
+            ? undefined
+            : await followLink(c, query.pageToken, [...scopeSegments(c), 'calendarView'], objectId);
+        const res = follow
+          ? await http.request(c, { path: follow, headers: PREFER })
+          : await http.request(c, {
+              path: `${scope(c)}/calendarView`,
+              headers: PREFER,
+              query: {
+                startDateTime: query.range.start,
+                endDateTime: query.range.end,
+                $top: query.limit ?? 50,
+                $orderby: 'start/dateTime',
+              },
+            });
+        const bookings = asArray(res?.value, 'outlook', 'calendarView.value').map(toBooking);
+        const next = nextLinkFrom(res);
+        return { bookings, ...(next !== undefined ? { nextPageToken: next } : {}) };
+      },
+
+      /**
+       * Incremental sync via calendarView delta. The token is the full
+       * `@odata.deltaLink` (and a page token the `@odata.nextLink`), followed
+       * verbatim as Graph requires. Graph v1.0 documents delta for the user's
+       * default calendar only, so a client pinned to a `calendarId` cannot sync.
+       * The window (`range`) is required on the first round and kept for every
+       * later one. Removed events, and events that left the window, arrive as
+       * deletes. An expired token (410) is `fullSyncRequired`.
+       */
+      async syncBookings(query = {}) {
+        if (query.range) assertValidRange(query.range, 'outlook');
+        const token = query.pageToken ?? query.syncToken;
+        if (token === undefined && !query.range) {
+          throw new UnibookingError({
+            provider: 'outlook',
+            code: 'INVALID_INPUT',
+            message: 'the first Outlook sync needs a range: calendarView delta tracks one window',
+          });
+        }
+        const c = await http.resolve();
+        if (c.calendarId) {
+          return unsupported(
+            'outlook',
+            'syncBookings on a specific calendarId (Graph v1.0 delta covers the default calendar only)',
+          );
+        }
+        const follow =
+          token === undefined
+            ? undefined
+            : await followLink(
+                c,
+                token,
+                [...mailboxSegments(c), 'calendarView', 'delta'],
+                objectId,
+              );
+        let res: any;
+        try {
+          res = follow
+            ? await http.request(c, { path: follow, headers: PREFER_DELTA })
+            : await http.request(c, {
+                path: `${who(c)}/calendarView/delta`,
+                headers: PREFER_DELTA,
+                query: { startDateTime: query.range!.start, endDateTime: query.range!.end },
+              });
+        } catch (e) {
+          if (
+            isUnibookingError(e) &&
+            (e.httpStatus === 410 ||
+              (e.providerCode !== undefined && RESYNC_CODES.has(e.providerCode)))
+          ) {
+            return { changes: [], fullSyncRequired: true };
+          }
+          throw e;
+        }
+        const changes: BookingChange[] = asArray(res?.value, 'outlook', 'delta.value').map(
+          (item: any): BookingChange =>
+            item && typeof item === 'object' && '@removed' in item
+              ? { type: 'delete', id: reqString(item.id, 'outlook', 'delta.id') }
+              : { type: 'upsert', booking: toBooking(item) },
+        );
+        const next = nextLinkFrom(res);
+        const delta =
+          typeof res?.['@odata.deltaLink'] === 'string' && res['@odata.deltaLink']
+            ? res['@odata.deltaLink']
+            : undefined;
+        return {
+          changes,
+          ...(next !== undefined ? { nextPageToken: next } : {}),
+          ...(delta !== undefined ? { syncToken: delta } : {}),
+        };
+      },
+
+      /** A Graph subscription to the calendar's events. Graph validates
+       *  `input.address` synchronously while creating it: the endpoint must
+       *  already answer the `validationToken` handshake (see
+       *  `graphValidationToken` in `unibooking/webhooks/outlook`). */
+      async watchBookings(input) {
+        assertWatchInput(input);
+        const c = await http.resolve();
+        const res = await http.request(c, {
+          method: 'POST',
+          path: 'subscriptions',
+          body: {
+            changeType: 'created,updated,deleted',
+            notificationUrl: input.address,
+            // A resource path in the body, not a request URL: Graph's examples
+            // carry ids raw (`users/{id}/events`, `users/AAD-UPN:a@b.com/...`),
+            // so the URL escaping `scope` applies does not belong here.
+            resource: `${scopeSegments(c).join('/')}/events`,
+            expirationDateTime: subscriptionExpiry(env.now(), input.ttlSeconds),
+            clientState: input.token,
+            ...(input.lifecycleAddress ? { lifecycleNotificationUrl: input.lifecycleAddress } : {}),
+          },
+        });
+        return toWatch(res);
+      },
+
+      async renewWatch(watch, input) {
+        assertWatchInput(input);
+        const c = await http.resolve();
+        const res = await http.request(c, {
+          method: 'PATCH',
+          path: `subscriptions/${encodeURIComponent(watch.id)}`,
+          body: { expirationDateTime: subscriptionExpiry(env.now(), input.ttlSeconds) },
+        });
+        return toWatch(res);
+      },
+
+      async stopWatch(watch) {
+        const c = await http.resolve();
+        try {
+          await http.request(c, {
+            method: 'DELETE',
+            path: `subscriptions/${encodeURIComponent(watch.id)}`,
+            parse: 'none',
+          });
+        } catch (e) {
+          // Already expired or deleted: the state the caller asked for.
+          if (isUnibookingError(e) && e.code === 'NOT_FOUND') return;
+          throw e;
+        }
+      },
+
+      // Graph calendars have a name and a named colour (`providerOptions.color`,
+      // e.g. 'lightBlue'); `hexColor` is read-only, and there is no per-calendar
+      // zone or description, so those inputs have nowhere to go.
+      async createCalendar(input) {
+        if (!input.name?.trim()) {
+          throw new UnibookingError({
+            provider: 'outlook',
+            code: 'INVALID_INPUT',
+            message: 'createCalendar requires a name',
+          });
+        }
+        const c = await http.resolve();
+        const res = await http.request(c, {
+          method: 'POST',
+          path: `${who(c)}/calendars`,
+          body: { name: input.name.trim(), ...input.providerOptions },
+        });
+        return toCalendar(res);
+      },
+
+      async updateCalendar(id, input) {
+        const c = await http.resolve();
+        const path = `${who(c)}/calendars/${encodeURIComponent(id)}`;
+        const body = {
+          ...(input.name !== undefined ? { name: input.name } : {}),
+          ...input.providerOptions,
+        };
+        const res =
+          Object.keys(body).length > 0
+            ? await http.request(c, { method: 'PATCH', path, body })
+            : await http.request(c, { path });
+        return toCalendar(res);
+      },
+
+      async deleteCalendar(id) {
+        const c = await http.resolve();
+        const path = `${who(c)}/calendars/${encodeURIComponent(id)}`;
+        // Graph refuses to delete the default calendar; say so before trying.
+        const cal = await http.request(c, { path });
+        if (cal?.isDefaultCalendar === true) {
+          throw new UnibookingError({
+            provider: 'outlook',
+            code: 'INVALID_INPUT',
+            message: "The default calendar can't be deleted",
+          });
+        }
+        await http.request(c, { method: 'DELETE', path, parse: 'none' });
+      },
+
+      async listCalendars(query) {
+        const c = await http.resolve();
+        const follow =
+          query?.pageToken === undefined
+            ? undefined
+            : await followLink(c, query.pageToken, [...mailboxSegments(c), 'calendars'], objectId);
+        const res = follow
+          ? await http.request(c, { path: follow })
+          : await http.request(c, {
+              path: `${who(c)}/calendars`,
+              query: { $top: query?.limit },
+            });
+        const calendars = asArray(res?.value, 'outlook', 'calendars.value').map(toCalendar);
+        const next = nextLinkFrom(res);
+        return { calendars, ...(next !== undefined ? { nextPageToken: next } : {}) };
+      },
+
+      async searchAvailability(query): Promise<AvailabilitySlot[]> {
+        assertValidRange(query.range, 'outlook');
+        // getSchedule returns busy blocks only, so a slot size is required to
+        // derive free slots; it also doubles as the availabilityViewInterval.
+        if (typeof query.durationMinutes !== 'number' || query.durationMinutes <= 0) {
+          throw new UnibookingError({
+            provider: 'outlook',
+            code: 'INVALID_INPUT',
+            message:
+              'Outlook exposes busy time only; pass a positive durationMinutes to size each slot',
+          });
+        }
+        assertSlotRules(query, 'outlook');
+        const durationMinutes = query.durationMinutes;
+        const c = await http.resolve();
+        const schedules = requestedSchedules(query.providerOptions);
+        const toBusy = (items: any[]): BusyInterval[] =>
+          items.flatMap((it: any): BusyInterval[] => {
+            const start = graphToInstant(it?.start);
+            const end = graphToInstant(it?.end);
+            return start !== undefined && end !== undefined ? [{ start, end }] : [];
+          });
+
+        let busy: BusyInterval[];
+        if (schedules) {
+          // getSchedule lives under the mailbox calendar, never a specific
+          // calendarId, so target `${who}/calendar` rather than `scope(c)`.
+          // Microsoft documents it as unavailable to personal accounts.
+          const res = await http.request(c, {
+            method: 'POST',
+            path: `${who(c)}/calendar/getSchedule`,
+            headers: PREFER_UTC,
+            body: {
+              schedules,
+              startTime: graphDateTime(query.range.start),
+              endTime: graphDateTime(query.range.end),
+              availabilityViewInterval: viewInterval(durationMinutes),
+            },
+          });
+          // One scheduleInformation per requested mailbox. One that could not be
+          // read carries an `error` and no items: that is not a free calendar.
+          const entries = asArray(res?.value, 'outlook', 'getSchedule.value');
+          const failed = entries.find((entry: any) => entry?.error);
+          if (failed) {
+            const reason = failed.error.responseCode ?? failed.error.message ?? 'unknown error';
             throw new UnibookingError({
               provider: 'outlook',
-              code: 'INVALID_INPUT',
-              message: `more than ${MAX_BUSY_PAGES * 1000} events in the availability window; narrow the range`,
+              code: 'UPSTREAM',
+              message: `getSchedule could not read the schedule ${failed.scheduleId ?? '(unnamed)'}: ${reason}`,
             });
           }
-          const res = next
-            ? await http.request(c, { path: next, headers: PREFER_UTC })
-            : await http.request(c, {
-                path: `${scope(c)}/calendarView`,
-                headers: PREFER_UTC,
-                query: {
-                  startDateTime: query.range.start,
-                  endDateTime: query.range.end,
-                  $select: 'start,end,showAs,isCancelled',
-                  $top: 1000,
-                },
+          // A mailbox left out of the answer was not read either, so it is no
+          // more free than one carrying an error. Matched by address, any case;
+          // a mailbox asked for twice needs one answer.
+          const asked = new Map(schedules.map((s) => [s.toLowerCase(), s]));
+          if (entries.length < asked.size) {
+            const answered = new Set(
+              entries.map((entry: any) => String(entry?.scheduleId ?? '').toLowerCase()),
+            );
+            const missing = [...asked].filter(([key]) => !answered.has(key)).map(([, s]) => s);
+            throw new UnibookingError({
+              provider: 'outlook',
+              code: 'UPSTREAM',
+              message: `getSchedule returned no schedule for ${missing.join(', ')}; free/busy time unknown`,
+            });
+          }
+          // A slot is free only if it is free for every mailbox asked about, so
+          // their busy time is pooled.
+          const items = entries.flatMap((entry: any) =>
+            asArray(entry?.scheduleItems, 'outlook', 'getSchedule.scheduleItems'),
+          );
+          // Everything that is NOT 'free' (busy/tentative/oof/workingElsewhere/
+          // unknown) blocks a booking; drop items whose Graph times don't convert.
+          busy = toBusy(items.filter((it: any) => it?.status !== 'free'));
+        } else {
+          // The target calendar's own events, recurrences expanded. This is the
+          // path every account type supports, and the only one that can honour
+          // `calendarId`: getSchedule answers for a whole mailbox.
+          const events: any[] = [];
+          let next: string | undefined;
+          for (let page = 0; ; page++) {
+            if (page === MAX_BUSY_PAGES) {
+              throw new UnibookingError({
+                provider: 'outlook',
+                code: 'INVALID_INPUT',
+                message: `more than ${MAX_BUSY_PAGES * 1000} events in the availability window; narrow the range`,
               });
-          events.push(...asArray(res?.value, 'outlook', 'calendarView.value'));
-          next = nextLinkFrom(res);
-          if (!next) break;
+            }
+            const res = next
+              ? await http.request(c, {
+                  path: await followLink(c, next, [...scopeSegments(c), 'calendarView'], objectId),
+                  headers: PREFER_UTC,
+                })
+              : await http.request(c, {
+                  path: `${scope(c)}/calendarView`,
+                  headers: PREFER_UTC,
+                  query: {
+                    startDateTime: query.range.start,
+                    endDateTime: query.range.end,
+                    $select: 'start,end,showAs,isCancelled',
+                    $top: 1000,
+                  },
+                });
+            events.push(...asArray(res?.value, 'outlook', 'calendarView.value'));
+            next = nextLinkFrom(res);
+            if (!next) break;
+          }
+          busy = toBusy(events.filter(blocksTime));
         }
-        busy = toBusy(events.filter(blocksTime));
-      }
-      return computeSlots({
-        range: query.range,
-        durationMinutes,
-        busy,
-        ...slotRulesOf(query),
-        now: env.now(),
-      });
-    },
-  }),
+        return computeSlots({
+          range: query.range,
+          durationMinutes,
+          busy,
+          ...slotRulesOf(query),
+          now: env.now(),
+        });
+      },
+    };
+  },
 });

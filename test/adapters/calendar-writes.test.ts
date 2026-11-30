@@ -77,6 +77,9 @@ describe('google: calendar writes', () => {
     let body: any;
     const pool = agent.get(ORIGIN);
     pool
+      .intercept({ path: ENTRY_PATH, method: 'GET' })
+      .reply(200, JSON.stringify(ENTRY), { headers: JSON_HEADERS });
+    pool
       .intercept({
         path: `/calendar/v3/calendars/${encodeURIComponent(ENTRY.id)}`,
         method: 'PATCH',

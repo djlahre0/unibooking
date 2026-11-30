@@ -84,7 +84,7 @@ describe('mindbody classes', () => {
     expect(k.booked).toBe(12);
     expect(k.available).toBe(8);
     expect(k.full).toBe(false);
-    expect(k.waitlistCapacity).toBe(5);
+    expect(k.waitlistCapacity).toBeUndefined(); // WebCapacity is an online-booking limit
     expect(k.waitlistCount).toBe(1);
     expect(k.status).toBe('scheduled');
   });

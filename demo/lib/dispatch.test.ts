@@ -234,3 +234,49 @@ describe('listCalendars', () => {
     expect(err?.code).toBe('UNSUPPORTED');
   });
 });
+
+describe('dispatch: createBooking', () => {
+  function creating() {
+    const seen: { input?: Record<string, unknown> } = {};
+    const client = {
+      id: 'acuity',
+      createBooking: async (input: Record<string, unknown>) => {
+        seen.input = input;
+        return { id: 'b1' };
+      },
+    } as unknown as BookingClient;
+    return { client, seen };
+  }
+  const base = { title: 'Cut', start: '2026-09-22T10:00:00Z', end: '2026-09-22T10:45:00Z' };
+
+  it('sends the customer phone with the name and email', async () => {
+    const { client, seen } = creating();
+    await dispatch(client, 'createBooking', {
+      ...base,
+      customerName: 'Ann Lee',
+      customerEmail: 'ann@example.com',
+      customerPhone: '+1 555 0100',
+    });
+    expect(seen.input?.customer).toEqual({
+      name: 'Ann Lee',
+      email: 'ann@example.com',
+      phone: '+1 555 0100',
+    });
+  });
+
+  it('forwards provider options, e.g. Acuity admin mode', async () => {
+    const { client, seen } = creating();
+    await dispatch(client, 'createBooking', { ...base, providerOptions: { admin: true } });
+    expect(seen.input?.providerOptions).toEqual({ admin: true });
+  });
+
+  it('refuses provider options that are not a JSON object', async () => {
+    const { client, seen } = creating();
+    for (const providerOptions of ['admin', ['admin'], 42]) {
+      await expect(
+        dispatch(client, 'createBooking', { ...base, providerOptions }),
+      ).rejects.toMatchObject({ code: 'INVALID_INPUT' });
+    }
+    expect(seen.input).toBeUndefined();
+  });
+});

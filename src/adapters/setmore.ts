@@ -11,7 +11,14 @@ import {
 } from '../adapter-kit';
 import type { HttpContext } from '../http';
 import { UnibookingError } from '../errors';
-import { assertValidRange, endFromDuration, isInstant, parseOffsetMinutes } from '../time';
+import {
+  assertValidRange,
+  endFromDuration,
+  isInstant,
+  parseOffsetMinutes,
+  wallClockIn,
+  zonedToInstant,
+} from '../time';
 import { slotsWithinRange } from '../availability';
 import { localToInstant } from '../tz';
 
@@ -110,6 +117,11 @@ function takeApiVersion(
  *  hundreds of calls. */
 const MAX_AVAILABILITY_DAYS = 62;
 
+/** v1 `slots` returns at most this many slots for a day: the documented
+ *  maximum of its `slot_limit` (developers.setmore.com changelog, "Get
+ *  available slots"). */
+const MAX_SLOT_LIMIT = 30;
+
 function enc(id: string): string {
   return encodeURIComponent(id);
 }
@@ -177,27 +189,36 @@ function toSetmoreInstant(iso: string): string {
   return `${new Date(ms).toISOString().slice(0, 16)}Z`;
 }
 
-/** Each calendar day the range touches, each endpoint read in its OWN offset:
- *  RFC3339 lets `end` carry a different one (e.g. across a DST change), and
- *  reusing the start's offset shifts the last day. */
+/** Each calendar day, in `timezone`, that the range touches. `selected_date` is
+ *  read in the `timezone` sent beside it and the slots come back as that zone's
+ *  wall clock, so the days must be that zone's too: reading them in the range's
+ *  own offsets skipped the local evening before a UTC-morning window, and asked
+ *  for days the window never reaches in the zone. */
 function datesInRange(
   startIso: string,
   endIso: string,
+  timezone: string,
 ): Array<{ y: number; m: number; d: number }> {
-  const startMs = Date.parse(startIso) + (parseOffsetMinutes(startIso) ?? 0) * 60_000;
-  const endMs = Date.parse(endIso) + (parseOffsetMinutes(endIso) ?? 0) * 60_000;
-  const out: Array<{ y: number; m: number; d: number }> = [];
-  const cursor = new Date(
-    Date.UTC(
-      new Date(startMs).getUTCFullYear(),
-      new Date(startMs).getUTCMonth(),
-      new Date(startMs).getUTCDate(),
-    ),
-  );
+  const startLocal = wallClockIn(startIso, timezone);
+  const endLocal = wallClockIn(endIso, timezone);
+  if (startLocal === undefined || endLocal === undefined) {
+    throw new UnibookingError({
+      provider: 'setmore',
+      code: 'INVALID_INPUT',
+      message: `range.timezone is not a time zone Setmore slots can be read in: ${timezone}`,
+    });
+  }
+  const lastDate = endLocal.slice(0, 10);
   // `range.end` is exclusive, so a day that begins exactly at it is not touched
   // by the range: `<=` here spent a request on the day after a whole-day query
   // and returned that day's slots as if they were in range.
-  while (cursor.getTime() < endMs) {
+  const endsAtMidnight =
+    Date.parse(zonedToInstant(`${lastDate}T00:00:00`, timezone)) >= Date.parse(endIso);
+  const out: Array<{ y: number; m: number; d: number }> = [];
+  const cursor = new Date(`${startLocal.slice(0, 10)}T00:00:00Z`);
+  for (;;) {
+    const date = cursor.toISOString().slice(0, 10);
+    if (date > lastDate || (date === lastDate && endsAtMidnight)) break;
     // An over-wide range is a caller error, not something to quietly truncate.
     if (out.length >= MAX_AVAILABILITY_DAYS) {
       throw new UnibookingError({
@@ -310,6 +331,24 @@ function requireField(value: string | undefined, hint: string): string {
   return value;
 }
 
+/** Whether a customer-search hit is `customer`. With an email or phone, at
+ *  least one must be equal (email case-insensitively, phone by its digits) and
+ *  neither may differ; with neither, the first AND last name must both be
+ *  equal, case-insensitively. */
+function isSameCustomer(hit: any, customer: Customer, first: string, last: string): boolean {
+  const lower = (v: unknown) =>
+    String(v ?? '')
+      .trim()
+      .toLowerCase();
+  const digits = (v: unknown) => String(v ?? '').replace(/\D/g, '');
+  const checks: boolean[] = [];
+  if (customer.email && hit?.email_id) checks.push(lower(hit.email_id) === lower(customer.email));
+  if (customer.phone && hit?.cell_phone)
+    checks.push(digits(hit.cell_phone) === digits(customer.phone));
+  if (customer.email || customer.phone) return checks.length > 0 && checks.every(Boolean);
+  return lower(hit?.first_name) === lower(first) && lower(hit?.last_name) === lower(last);
+}
+
 async function findOrCreateCustomer(
   http: HttpContext<SetmoreCredentials>,
   c: SetmoreCredentials,
@@ -317,18 +356,24 @@ async function findOrCreateCustomer(
 ): Promise<string> {
   if (customer.id) return customer.id;
   const [first, ...rest] = (customer.name ?? '').trim().split(/\s+/).filter(Boolean);
-  // Lookup requires `firstname`: Setmore offers no email-only search, so a
-  // nameless customer can only ever be created, never matched.
-  if (first) {
+  // The search takes `email` without a name (Pipedream's published Setmore
+  // integration looks customers up by `email` alone; the v1 reference is no
+  // longer online), so an email-only customer is matched rather than created
+  // again as a new "Guest" on every call.
+  if (first || customer.email) {
     const res = await http.request(c, {
       path: `${V1}/customer`,
       query: {
-        firstname: first,
+        ...(first ? { firstname: first } : {}),
         ...(customer.email ? { email: customer.email } : {}),
         ...(customer.phone ? { phone: customer.phone } : {}),
       },
     });
-    const found = asArray(dataOf(res)?.customer, 'setmore', 'customer')[0];
+    // Taking the first hit attached a booking for "John Smith" to whichever
+    // John came back first. Reuse only a hit that is provably this customer.
+    const found = asArray(dataOf(res)?.customer, 'setmore', 'customer').find((hit) =>
+      isSameCustomer(hit, customer, first ?? '', rest.join(' ')),
+    );
     if (found?.key) return String(found.key);
   }
   const created = await http.request(c, {
@@ -553,10 +598,13 @@ export const setmore = defineAdapter<SetmoreCredentials>({
       const data = dataOf(res);
       // startDate/endDate are whole dates (dd-mm-yyyy), so Setmore returns both
       // entire end days regardless of the times asked for. Trim to the instants.
+      // The list takes no customer filter, so `customerId` is applied to each
+      // page here (before `limit` below), keeping the cursor even when a page
+      // filters down to nothing.
       let bookings = bookingsWithinRange(
         asArray(data?.appointments, 'setmore', 'appointments').map(toBooking),
         query.range,
-      );
+      ).filter((b) => query.customerId === undefined || b.customer?.id === query.customerId);
       const cursor = data?.cursor;
       // Docs never specify how the final page is signalled; treat an absent,
       // empty, or unchanged cursor as terminal.
@@ -600,35 +648,57 @@ export const setmore = defineAdapter<SetmoreCredentials>({
       const durationMinutes = query.durationMinutes;
       const c = await http.resolve();
       const out: AvailabilitySlot[] = [];
-      for (const day of datesInRange(query.range.start, query.range.end)) {
-        const res = await http.request(c, {
-          method: 'POST',
-          path: `${V1}/slots`,
-          body: {
-            staff_key: staffKey,
-            service_key: serviceKey,
-            selected_date: toSlashDate(day.y, day.m, day.d),
-            timezone,
-            // `slot_limit` caps how many slots the day returns and defaults to 30
-            // upstream, so a full day of short slots is truncated server-side.
-            // It is deliberately not defaulted here (the account's own default is
-            // the honest one); raise it via providerOptions when you need more.
-            ...(query.providerOptions ?? {}),
-          },
-        });
+      for (const day of datesInRange(query.range.start, query.range.end, timezone)) {
+        const body: Record<string, unknown> = {
+          staff_key: staffKey,
+          service_key: serviceKey,
+          selected_date: toSlashDate(day.y, day.m, day.d),
+          timezone,
+          // `slot_limit` caps how many slots a day returns, counted from the
+          // start of the day, so a 15-minute grid ran out before the afternoon
+          // and the trim below returned nothing for a 14:00-17:00 query. Ask
+          // for the documented maximum; providerOptions may still override it.
+          slot_limit: MAX_SLOT_LIMIT,
+          ...(query.providerOptions ?? {}),
+        };
+        const res = await http.request(c, { method: 'POST', path: `${V1}/slots`, body });
         const localDate = `${day.y}-${pad(day.m)}-${pad(day.d)}`;
-        for (const raw of slotValues(rawDataOf(res))) {
+        const values = slotValues(rawDataOf(res));
+        let lastStart: string | undefined;
+        for (const raw of values) {
           const clock = parseSlotClock(raw);
           if (!clock) continue;
           const start = localToInstant(`${localDate}T${clock.hh}:${clock.mm}:00`, timezone, (ms) =>
             new Date(ms).toISOString(),
           );
           if (!start) continue;
+          if (lastStart === undefined || Date.parse(start) > Date.parse(lastStart)) {
+            lastStart = start;
+          }
           out.push({
             start,
             end: endFromDuration(start, durationMinutes),
             staffId: staffKey,
             raw,
+          });
+        }
+        // A day that came back at the limit may have been cut short, and
+        // nothing on v1 pages past it. Answering anyway would silently omit
+        // the day's later slots, so refuse unless the window ends by the last
+        // slot that did come back (everything it asked for is then present).
+        const sentLimit = Number(body.slot_limit);
+        const limit = Math.min(
+          Number.isFinite(sentLimit) && sentLimit > 0 ? sentLimit : MAX_SLOT_LIMIT,
+          MAX_SLOT_LIMIT,
+        );
+        if (
+          values.length >= limit &&
+          (lastStart === undefined || Date.parse(query.range.end) > Date.parse(lastStart))
+        ) {
+          throw new UnibookingError({
+            provider: 'setmore',
+            code: 'UNSUPPORTED',
+            message: `Setmore returned ${values.length} slots for ${toSlashDate(day.y, day.m, day.d)}, its slot_limit of ${limit}, so that day's slots after ${lastStart ?? 'the start of the day'} may be missing and v1 cannot page past them; end the window by ${lastStart ?? 'the first slot'} to get a complete answer`,
           });
         }
       }

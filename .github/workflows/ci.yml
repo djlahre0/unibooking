@@ -28,3 +28,33 @@ jobs:
       - run: npm test
       - run: npm run build
       - run: npm pack --dry-run
+
+  # The demo is a separate package that consumes the library through
+  # `file:..`, i.e. from the root's built `dist/`. So the library is installed
+  # and built first: the same order demo/vercel.json uses to deploy it.
+  demo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            demo/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - run: npm ci
+        working-directory: demo
+      - run: npm test
+        working-directory: demo
+      - run: npm run lint
+        working-directory: demo
+      # Before the type check: `next build` generates the route types it reads.
+      - run: npm run build
+        working-directory: demo
+      - run: npx tsc --noEmit
+        working-directory: demo

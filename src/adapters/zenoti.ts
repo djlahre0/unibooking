@@ -248,6 +248,26 @@ async function findOrCreateGuest(
     });
     const found = asArray(res?.guests, 'zenoti', 'guests.search')[0];
     if (found?.id) return String(found.id);
+  } else if (customer.phone) {
+    // `guests/search` takes `phone` too, so a phone-only customer is looked up
+    // instead of created again on every booking. How it matches is not
+    // documented, so a hit is reused only when its mobile number (with or
+    // without its country code) has the same digits as the one asked for.
+    const res = await http.request(c, {
+      path: 'guests/search',
+      query: { center_id: c.centerId, phone: customer.phone },
+    });
+    const digits = (v: unknown) => String(v ?? '').replace(/\D/g, '');
+    const wanted = digits(customer.phone);
+    const found = asArray(res?.guests, 'zenoti', 'guests.search').find((g: any) => {
+      const mobile = g?.personal_info?.mobile_phone;
+      const number = digits(mobile?.number);
+      return (
+        number !== '' &&
+        (number === wanted || `${digits(mobile?.country_code)}${number}` === wanted)
+      );
+    });
+    if (found?.id) return String(found.id);
   }
   const [firstName, ...rest] = (customer.name ?? 'Guest').trim().split(/\s+/);
   // `mobile_phone` is `{country_code, number}`. The canonical Customer has no
@@ -418,6 +438,63 @@ async function getAppointment(
   return toBooking(res);
 }
 
+/** Throw CONFLICT, before anything is cancelled, when invoice `invoiceId`
+ *  holds anything besides appointment `apptId` (`appt` is its own read).
+ *  `GET invoices/{id}` returns `invoice_items` and `appointments` only when
+ *  expanded; an appointment points at its line through `invoice_item_id`. */
+async function assertInvoiceHoldsOnly(
+  http: HttpContext<ZenotiCredentials>,
+  c: ZenotiCredentials,
+  invoiceId: string,
+  apptId: string,
+  appt: Record<string, any>,
+): Promise<void> {
+  const res = await http.request(c, {
+    // `expand` repeats per value, which a query object cannot express.
+    path: `invoices/${enc(invoiceId)}?expand=InvoiceItems&expand=Appointments`,
+  });
+  const invoice = asRecord(res?.invoice, 'zenoti', 'invoice');
+  // Without its lines nothing can show the invoice holds only this one, and
+  // the cancel would take everything on it: refuse rather than guess.
+  if (!Array.isArray(invoice.invoice_items)) {
+    throw new UnibookingError({
+      provider: 'zenoti',
+      code: 'UPSTREAM',
+      message: `invoice ${invoiceId} came back without invoice_items, so it cannot be shown to hold only appointment ${apptId}; nothing was cancelled`,
+    });
+  }
+  const items = invoice.invoice_items as any[];
+  const appointments = asArray(invoice.appointments, 'zenoti', 'invoice.appointments');
+  const ownLine =
+    appt.invoice_item_id ??
+    appt.invoice_item?.id ??
+    appointments.find((a) => String(a?.id) === apptId)?.invoice_item_id;
+  const lineOf = (x: any) => String(x?.invoice_item_id ?? '');
+  // An unknown own line leaves a lone line as the only reading; with more,
+  // every one of them is named.
+  const otherItems =
+    ownLine === undefined
+      ? items.length > 1
+        ? items
+        : []
+      : items.filter((x) => lineOf(x) !== String(ownLine));
+  const otherLines = new Set(otherItems.map(lineOf));
+  const otherAppointments = appointments.filter(
+    (a) => String(a?.id) !== apptId && !otherLines.has(lineOf(a)),
+  );
+  const others = [
+    ...otherItems.map((x) => String(x?.name ?? x?.invoice_item_id ?? 'an item')),
+    ...otherAppointments.map((a) => String(a?.service_name ?? `appointment ${a?.id}`)),
+  ];
+  if (others.length > 0) {
+    throw new UnibookingError({
+      provider: 'zenoti',
+      code: 'CONFLICT',
+      message: `Zenoti cancels a whole invoice (every appointment and purchase on it), and invoice ${invoiceId} also holds: ${others.join(', ')}; cancelling appointment ${apptId} would cancel those too, so nothing was cancelled`,
+    });
+  }
+}
+
 export const zenoti = defineAdapter<ZenotiCredentials>({
   id: 'zenoti',
   capabilities: {
@@ -547,6 +624,38 @@ export const zenoti = defineAdapter<ZenotiCredentials>({
     },
 
     async updateBooking(id, input) {
+      // Only the reschedule below is ever written, so a status given WITH a
+      // range was read by nothing: `{ range, status: 'cancelled' }` moved an
+      // appointment the caller asked to cancel. Refuse the pair before anything
+      // is sent.
+      if (input.range && input.status !== undefined) {
+        throw new UnibookingError({
+          provider: 'zenoti',
+          code: 'INVALID_INPUT',
+          message:
+            input.status === 'cancelled'
+              ? 'Zenoti cannot reschedule and cancel in one update; make two calls: updateBooking() with range alone, then cancelBooking() to cancel'
+              : `Zenoti updateBooking can only reschedule (cannot set "${input.status}"); pass range alone to reschedule`,
+        });
+      }
+      // Same rule for every other field: the reschedule chain writes only the
+      // new slot (range, staffId, serviceId), so anything else was dropped while
+      // the appointment moved and the call reported success. `notify` may be
+      // ignored, as the canonical type allows; `allDay: false` is a timed
+      // appointment, which is all Zenoti writes.
+      if (input.range) {
+        const dropped = [
+          ...(['title', 'description', 'location'] as const).filter((k) => input[k] !== undefined),
+          ...(input.allDay === true ? ['allDay'] : []),
+        ];
+        if (dropped.length > 0) {
+          throw new UnibookingError({
+            provider: 'zenoti',
+            code: 'INVALID_INPUT',
+            message: `Zenoti updateBooking cannot write ${dropped.join(', ')}: a reschedule sends only the new slot (range, staffId, serviceId), so ${dropped.length > 1 ? 'they' : 'it'} would be dropped; omit ${dropped.length > 1 ? 'them' : 'it'}`,
+          });
+        }
+      }
       const c = await http.resolve();
       if (!input.range) {
         throw new UnibookingError({
@@ -589,29 +698,50 @@ export const zenoti = defineAdapter<ZenotiCredentials>({
 
     async cancelBooking(id, options) {
       const c = await http.resolve();
-      const current = await http.request(c, { path: `appointments/${enc(id)}` });
+      const current = asRecord(
+        await http.request(c, { path: `appointments/${enc(id)}` }),
+        'zenoti',
+        'appointment',
+      );
       const invoiceId = reqString(
-        String(asRecord(current, 'zenoti', 'appointment').invoice_id ?? ''),
+        String(current.invoice_id ?? ''),
         'zenoti',
         'appointment.invoice_id',
       );
+      // The only cancel is per INVOICE, and it "will cancel all the appointments
+      // and purchases associated with the invoice": cancelling one service of a
+      // multi-service or multi-guest invoice silently cancelled the rest. Read
+      // the invoice's lines first and refuse unless this appointment is all it
+      // holds.
+      await assertInvoiceHoldsOnly(http, c, invoiceId, id, current);
       await http.request(c, {
         method: 'PUT',
         path: `invoices/${enc(invoiceId)}/cancel`,
-        query: { ...(options?.reason ? { comments: options.reason } : {}) },
+        // `comments` is mandatory or optional "depending on your configuration",
+        // so it is always sent rather than left for that setting to reject.
+        query: { comments: options?.reason ? options.reason : 'Cancelled' },
         parse: 'none',
       });
     },
 
     async listBookings(query) {
       assertValidRange(query.range, 'zenoti');
-      // Zenoti caps the appointment list at a 7-day window.
-      const spanMs = Date.parse(query.range.end) - Date.parse(query.range.start);
-      if (spanMs > 7 * 24 * 60 * 60 * 1000) {
+      // `start_date` and `end_date` are whole dates, must differ, and `end_date`
+      // is EXCLUSIVE, so a same-day window (09:00 → 17:00) collapses to nothing.
+      // Ask for every date the window touches, plus one, then trim below.
+      const startDate = query.range.start.slice(0, 10);
+      const lastDate = lastDateTouched(query.range);
+      const endDate = addDays(lastDate > startDate ? lastDate : startDate, 1);
+      // Zenoti caps the appointment list at a 7-day window. What it sees is the
+      // whole-date window above, not the span between the caller's instants:
+      // seven days starting at 10:00 touch eight dates.
+      const days =
+        (Date.parse(`${endDate}T00:00:00Z`) - Date.parse(`${startDate}T00:00:00Z`)) / 86_400_000;
+      if (days > 7) {
         throw new UnibookingError({
           provider: 'zenoti',
           code: 'INVALID_INPUT',
-          message: 'Zenoti listBookings supports a maximum 7-day range',
+          message: `Zenoti listBookings supports a maximum 7-day range, counted in whole dates: ${startDate} through ${lastDate} is ${days}`,
         });
       }
       if (query.pageToken !== undefined) {
@@ -623,17 +753,12 @@ export const zenoti = defineAdapter<ZenotiCredentials>({
         });
       }
       const c = await http.resolve();
-      // `start_date` and `end_date` are whole dates, must differ, and `end_date`
-      // is EXCLUSIVE, so a same-day window (09:00 → 17:00) collapses to nothing.
-      // Ask for every date the window touches, plus one, then trim below.
-      const startDate = query.range.start.slice(0, 10);
-      const lastDate = lastDateTouched(query.range);
       const res = await http.request(c, {
         path: 'appointments',
         query: {
           center_id: c.centerId,
           start_date: startDate,
-          end_date: addDays(lastDate > startDate ? lastDate : startDate, 1),
+          end_date: endDate,
           therapist_id: query.staffId,
           // Cancelled and no-show appointments are omitted unless this is set,
           // so `status: 'cancelled'` could otherwise never match anything.
@@ -642,11 +767,17 @@ export const zenoti = defineAdapter<ZenotiCredentials>({
             : {}),
         },
       });
-      // Whole-date fetching overshoots the caller's instants at both ends.
+      // Whole-date fetching overshoots the caller's instants at both ends. The
+      // endpoint takes no guest filter, so `customerId` (the guest id) is
+      // applied here too, before `limit`.
       const bookings = bookingsWithinRange(
         asArray(res?.appointments, 'zenoti', 'appointments').map(toBooking),
         query.range,
-      ).filter((b) => query.status === undefined || b.status === query.status);
+      ).filter(
+        (b) =>
+          (query.status === undefined || b.status === query.status) &&
+          (query.customerId === undefined || b.customer?.id === query.customerId),
+      );
       // The endpoint returns no cursor, so `limit` is applied client-side and no
       // nextPageToken is fabricated.
       return { bookings: query.limit !== undefined ? bookings.slice(0, query.limit) : bookings };

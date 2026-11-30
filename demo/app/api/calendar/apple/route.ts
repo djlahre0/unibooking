@@ -4,6 +4,7 @@ import { appOrigin, readCalendarConfig } from '@/lib/calendar/config';
 import { parseCookies, sessionCookies } from '@/lib/calendar/session';
 import { clientIp, disabled, forbidden, json, rateLimited, sameOrigin } from '@/lib/calendar/http';
 import { serializeError } from '@/lib/result';
+import { serverFetchFor } from '@/lib/server-fetch';
 import { allow } from '@/lib/rate-limit';
 
 export const runtime = 'nodejs';
@@ -45,7 +46,10 @@ export async function POST(req: Request): Promise<Response> {
   }
 
   try {
-    await apple({ username: appleId, appPassword }, { timeoutMs: 10_000 }).listCalendars!();
+    await apple(
+      { username: appleId, appPassword },
+      { timeoutMs: 10_000, fetch: serverFetchFor('apple') },
+    ).listCalendars!();
   } catch (e) {
     if (isUnibookingError(e) && (e.code === 'AUTH' || e.code === 'FORBIDDEN')) {
       return json(

@@ -69,7 +69,11 @@ describe('POST /api/call: origin guard', () => {
   // other site, which would spend this deployment's rate budget and put its
   // IP behind someone else's traffic.
   it('refuses a cross-origin POST', async () => {
-    const res = await post({ provider: 'square', op: 'listBookings' }, '9.9.9.1', 'https://evil.example');
+    const res = await post(
+      { provider: 'square', op: 'listBookings' },
+      '9.9.9.1',
+      'https://evil.example',
+    );
     expect(res.status).toBe(403);
     expect((await res.json()).error.code).toBe('FORBIDDEN');
   });
@@ -174,5 +178,57 @@ describe('POST /api/call: baseUrl guard', () => {
     expect(res.status).toBe(400);
     const body = await res.json();
     expect(body.error.message).toContain('not available through the demo proxy');
+  });
+});
+
+describe('POST /api/call: redirects from a provider host', () => {
+  /** Square answers getBooking with a redirect first; records every request. */
+  function redirecting(location: string) {
+    const seen: Array<{ url: string; redirect: RequestRedirect | undefined }> = [];
+    vi.stubGlobal('fetch', async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      seen.push({ url, redirect: init.redirect });
+      if (seen.length === 1) return new Response(null, { status: 302, headers: { location } });
+      return new Response(JSON.stringify(FAKE_BOOKING_RESPONSE), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+    return seen;
+  }
+
+  const getBooking = {
+    provider: 'square',
+    op: 'getBooking',
+    creds: { accessToken: 'x', locationId: 'L1' },
+    args: { bookingId: 'b1' },
+  };
+
+  it('follows a redirect that stays on the provider host', async () => {
+    const seen = redirecting('/v2/bookings/b1-moved');
+    const body = await (await post(getBooking, '10.9.0.1')).json();
+    expect(body.ok).toBe(true);
+    expect(seen.map((s) => new URL(s.url).host)).toEqual([
+      'connect.squareup.com',
+      'connect.squareup.com',
+    ]);
+    // The runtime's own redirect-following is off: the route decides.
+    expect(seen.every((s) => s.redirect === 'manual')).toBe(true);
+  });
+
+  it('says why a refused redirect failed, and that retrying will not help', async () => {
+    redirecting('https://evil.example/collect');
+    const body = await (await post(getBooking, '10.9.0.3')).json();
+    expect(body.ok).toBe(false);
+    expect(body.error.message).toMatch(/refusing to follow a redirect/);
+    expect(body.error.message).toMatch(/evil\.example/);
+    expect(body.error.retryable).toBe(false);
+  });
+
+  it('never sends the visitor credentials to another host', async () => {
+    const seen = redirecting('https://evil.example/collect');
+    const body = await (await post(getBooking, '10.9.0.2')).json();
+    expect(body.ok).toBe(false);
+    expect(seen.map((s) => new URL(s.url).host)).toEqual(['connect.squareup.com']);
   });
 });

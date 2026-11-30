@@ -105,7 +105,7 @@ Provider API (Google, Square, Acuity, ...)
           authentication, applies the timeout (15 seconds by default) and sends it.
         </li>
         <li>
-          A provider error becomes a <code>UnibookingError</code> with a stable code, the
+          A provider error becomes a <code>UnibookingError</code>{' '}with a stable code, the
           provider&apos;s own code, its request id and any <code>Retry-After</code>.
         </li>
         <li>
@@ -159,7 +159,7 @@ Provider API (Google, Square, Acuity, ...)
           <strong>Sample Data</strong> runs in the browser against local storage. No network.
         </li>
         <li>
-          <strong>Providers that accept browser calls</strong> (7) run the adapter in the browser.
+          <strong>Providers that accept browser calls</strong>{' '}(7) run the adapter in the browser.
           The pasted token goes straight to the provider and never reaches this site&apos;s server.
         </li>
         <li>

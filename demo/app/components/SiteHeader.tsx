@@ -5,7 +5,8 @@ import { usePathname } from 'next/navigation';
 import Logo from './Logo';
 import SearchDialog from './SearchDialog';
 import ThemeToggle from '../ThemeToggle';
-import { GitHubIcon, NpmIcon } from './icons';
+import { CoffeeIcon, GitHubIcon, NpmIcon } from './icons';
+import { SUPPORT_URL } from '../../lib/site';
 
 const NAV = [
   { label: 'Explorer', href: '/', match: (p: string) => p === '/' },
@@ -65,6 +66,16 @@ export default function SiteHeader() {
             title="npm package"
           >
             <NpmIcon size={20} />
+          </a>
+          <a
+            className="icon-link icon-link-support"
+            href={SUPPORT_URL}
+            target="_blank"
+            rel="noreferrer"
+            aria-label="Buy me a coffee"
+            title="Support the project: buy me a coffee"
+          >
+            <CoffeeIcon size={19} />
           </a>
           <ThemeToggle />
         </div>

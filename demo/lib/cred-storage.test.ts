@@ -122,6 +122,23 @@ describe('loadState', () => {
     expect(loadState(bad)).toEqual({ remember: true, providers: {} });
   });
 
+  it('drops a provider entry whose credentials are not all strings', () => {
+    // The page calls .trim() on every saved value: a number or null here, from
+    // a hand-edited or older store, would throw inside the click that selects
+    // the provider and leave the visitor stuck on the previous one.
+    const s = fakeStorage({
+      [STORAGE_KEY]: JSON.stringify({
+        remember: true,
+        providers: {
+          google: { creds: { accessToken: 123 }, env: 'default' },
+          square: { creds: { accessToken: null }, env: 'default' },
+          acuity: { creds: { userId: 'u', apiKey: 'k' }, env: 'default' },
+        },
+      }),
+    });
+    expect(Object.keys(loadState(s).providers)).toEqual(['acuity']);
+  });
+
   it('drops only the corrupt entry, keeping valid siblings', () => {
     const mixed = fakeStorage({
       [STORAGE_KEY]: JSON.stringify({

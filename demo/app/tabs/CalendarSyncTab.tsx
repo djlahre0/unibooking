@@ -87,7 +87,7 @@ export default function CalendarSyncTab({
         <div className="card">
           <div className="card-title">Calendar Sync</div>
           <p className="cal-muted">
-            {label} has no calendars. Calendar Sync links your project to one calendar provider at
+            {label}{' '}has no calendars. Calendar Sync links your project to one calendar provider at
             a time: choose Google Calendar, Outlook or Apple in the sidebar. To link your
             project&apos;s staff and services to {label}, use the Mapping tab.
           </p>

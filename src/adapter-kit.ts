@@ -199,7 +199,7 @@ export function defineAdapter<TCreds extends ProviderCredentials>(
         : m.listServices
           ? {
               getService: (id: string) =>
-                findInPages(def.id, 'service', id, (pageToken) =>
+                findInPages(def.id, 'service', 'listServices', id, (pageToken) =>
                   m.listServices!(pageToken ? { pageToken } : {}).then((r) => ({
                     items: r.services,
                     ...(r.nextPageToken ? { next: r.nextPageToken } : {}),
@@ -212,7 +212,7 @@ export function defineAdapter<TCreds extends ProviderCredentials>(
         : m.listStaff
           ? {
               getStaff: (id: string) =>
-                findInPages(def.id, 'staff member', id, (pageToken) =>
+                findInPages(def.id, 'staff member', 'listStaff', id, (pageToken) =>
                   m.listStaff!(pageToken ? { pageToken } : {}).then((r) => ({
                     items: r.staff,
                     ...(r.nextPageToken ? { next: r.nextPageToken } : {}),
@@ -231,7 +231,7 @@ export function defineAdapter<TCreds extends ProviderCredentials>(
       ...(m.listCalendars
         ? {
             getCalendar: (id: string) =>
-              findInPages(def.id, 'calendar', id, (pageToken) =>
+              findInPages(def.id, 'calendar', 'listCalendars', id, (pageToken) =>
                 m.listCalendars!(pageToken ? { pageToken } : {}).then((r) => ({
                   items: r.calendars,
                   ...(r.nextPageToken ? { next: r.nextPageToken } : {}),
@@ -285,7 +285,7 @@ function withCustomerGet(provider: ProviderId, ops: CustomerOps): CustomerOps {
   return {
     ...ops,
     get: (id: string) =>
-      findInPages(provider, 'customer', id, (pageToken) =>
+      findInPages(provider, 'customer', 'customers.list', id, (pageToken) =>
         list(pageToken ? { pageToken } : {}).then((r) => ({
           items: r.customers,
           ...(r.nextPageToken ? { next: r.nextPageToken } : {}),
@@ -297,10 +297,17 @@ function withCustomerGet(provider: ProviderId, ops: CustomerOps): CustomerOps {
 /** Upper bound on list pages walked by the get-by-id fallback. */
 const FIND_MAX_PAGES = 20;
 
-/** Find one entry by id across a paged list, or throw `NOT_FOUND`. */
+/**
+ * Find one entry by id across a paged list. `NOT_FOUND` only when the list
+ * ended without it. When the page cap stops the walk first, the entry may be on
+ * a later page, so that is `UNSUPPORTED` instead: this provider cannot look the
+ * id up at that depth, and re-walking the same pages (a retry) cannot change
+ * the answer. `listMethod` names the list to page through instead.
+ */
 async function findInPages<T extends { id: string }>(
   provider: ProviderId,
   what: string,
+  listMethod: string,
   id: string,
   page: (pageToken: string | undefined) => Promise<{ items: T[]; next?: string }>,
 ): Promise<T> {
@@ -309,10 +316,23 @@ async function findInPages<T extends { id: string }>(
     const { items, next } = await page(token);
     const hit = items.find((x) => x.id === id);
     if (hit) return hit;
-    if (!next) break;
+    if (!next) {
+      throw new UnibookingError({
+        provider,
+        code: 'NOT_FOUND',
+        message: `${what} ${id} not found`,
+      });
+    }
     token = next;
   }
-  throw new UnibookingError({ provider, code: 'NOT_FOUND', message: `${what} ${id} not found` });
+  throw new UnibookingError({
+    provider,
+    code: 'UNSUPPORTED',
+    message:
+      `${what} ${id} was not in the first ${FIND_MAX_PAGES} pages and the list goes on, so the ` +
+      `search was cut short: it may still exist. ${provider} has no by-id lookup; page through ` +
+      `${listMethod} yourself, following nextPageToken, to find it.`,
+  });
 }
 
 function assertVersioned(def: { id: ProviderId; capabilities: Capabilities }): void {
@@ -427,6 +447,16 @@ export function hexColor(v: unknown): string | undefined {
   if (typeof v !== 'string') return undefined;
   const m = /^#([0-9a-f]{6})(?:[0-9a-f]{2})?$/i.exec(v.trim());
   return m ? `#${m[1]}` : undefined;
+}
+
+/** The `user:password` credential of a Basic `Authorization` header, base64 of
+ *  its UTF-8 bytes (RFC 7617). Passwords are user-chosen: `btoa` on the string
+ *  itself throws above U+00FF and encodes U+0080–U+00FF as Latin-1 bytes. */
+export function basicAuth(username: string, password: string): string {
+  const bytes = new TextEncoder().encode(`${username}:${password}`);
+  let binary = '';
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary);
 }
 
 /** Throw a consistent UNSUPPORTED error (for capabilities a provider lacks). */

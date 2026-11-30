@@ -14,9 +14,24 @@ import { zoneOffsetMinutes } from './tz';
 const OFFSET_RE = /([+-]\d{2}:\d{2}|Z)$/i;
 const RFC3339_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?(\.\d+)?([+-]\d{2}:\d{2}|Z)$/i;
 
+const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})/;
+
+/** False when `s` opens with a `YYYY-MM-DD` whose day does not exist in that
+ *  month and year. `Date.parse` does not catch these: V8 rolls `02-31` over
+ *  into March rather than returning NaN, so the booking would silently land on
+ *  another day. Everything else is left to `Date.parse`. */
+function isRealCalendarDay(s: string): boolean {
+  const m = DATE_RE.exec(s);
+  if (!m) return true;
+  const year = Number(m[1]);
+  const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][Number(m[2]) - 1];
+  return days === undefined || Number(m[3]) <= days;
+}
+
 /** True if `s` is an RFC3339 timestamp with an explicit offset (an absolute instant). */
 export function isInstant(s: string): boolean {
-  return RFC3339_RE.test(s) && !Number.isNaN(Date.parse(s));
+  return RFC3339_RE.test(s) && !Number.isNaN(Date.parse(s)) && isRealCalendarDay(s);
 }
 
 /** Offset of an RFC3339 string in minutes east of UTC (`Z` → 0), or null if absent. */
@@ -47,14 +62,32 @@ export function formatWithOffset(epochMs: number, offsetMinutes: number): string
   return `${date}${sign}${pad(Math.trunc(abs / 60))}:${pad(abs % 60)}`;
 }
 
-/** Add minutes to an RFC3339 instant, preserving its original offset. If the
- *  input carries no offset, the result is emitted in UTC (`Z`). */
+/** The fractional seconds of an RFC3339 instant, dot included. */
+const FRACTION_RE = /:\d{2}(\.\d+)(?:[+-]\d{2}:\d{2}|Z)$/i;
+
+/** Add minutes to an RFC3339 instant, preserving its original offset and its
+ *  fractional seconds. If the input carries no offset, the result is emitted
+ *  in UTC (`Z`). */
 export function addMinutes(iso: string, minutes: number): string {
   const epoch = Date.parse(iso);
   if (Number.isNaN(epoch)) throw new RangeError(`addMinutes: not a valid timestamp: ${iso}`);
   const offset = parseOffsetMinutes(iso);
   const shifted = epoch + minutes * 60_000;
-  return offset === null ? new Date(shifted).toISOString() : formatWithOffset(shifted, offset);
+  if (offset === null) return new Date(shifted).toISOString();
+  const whole = formatWithOffset(shifted, offset);
+  const ms = new Date(shifted).getUTCMilliseconds();
+  // The input's own digits while the shift leaves them alone (they may run
+  // past the milliseconds `Date` keeps); otherwise the new milliseconds.
+  const given = FRACTION_RE.exec(iso)?.[1];
+  const fraction =
+    given !== undefined && ms === new Date(epoch).getUTCMilliseconds()
+      ? given
+      : ms !== 0
+        ? `.${pad(ms, 3)}`
+        : '';
+  if (!fraction) return whole;
+  const suffix = offset === 0 ? 1 : 6; // `Z`, or `±HH:MM`
+  return whole.slice(0, -suffix) + fraction + whole.slice(-suffix);
 }
 
 /** Compute an end instant from a start and a duration in minutes. */
@@ -72,14 +105,14 @@ export function durationMinutes(start: string, end: string): number {
 export function assertValidRange(range: TimeRange, provider: ProviderId): void {
   const s = Date.parse(range.start);
   const e = Date.parse(range.end);
-  if (Number.isNaN(s)) {
+  if (Number.isNaN(s) || !isRealCalendarDay(range.start)) {
     throw new UnibookingError({
       provider,
       code: 'INVALID_INPUT',
       message: `range.start is not a valid timestamp: ${range.start}`,
     });
   }
-  if (Number.isNaN(e)) {
+  if (Number.isNaN(e) || !isRealCalendarDay(range.end)) {
     throw new UnibookingError({
       provider,
       code: 'INVALID_INPUT',

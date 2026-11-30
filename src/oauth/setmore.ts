@@ -23,7 +23,8 @@ export interface SetmoreOAuthConfig {
   fetch?: typeof fetch;
   /** Injectable clock, so `expiresAt` is deterministic in tests. */
   now?: () => number;
-  /** Token-request timeout in ms. Default 15000. */
+  /** Token-request timeout in ms, response body included. Default 15000. `0`
+   *  or `Infinity` disables the timeout. */
   timeoutMs?: number;
 }
 
@@ -45,12 +46,11 @@ export function setmoreOAuth(config: SetmoreOAuthConfig = {}): OAuthClient {
 
     async refresh(refreshToken): Promise<OAuthTokens> {
       const url = `${base}/api/v1/o/oauth2/token?refreshToken=${encodeURIComponent(refreshToken)}`;
-      const res = await tokenFetch('setmore', config, url, {
+      const { res, text } = await tokenFetch('setmore', config, url, {
         method: 'GET',
         headers: { accept: 'application/json' },
       });
 
-      const text = await res.text();
       let parsed: any;
       try {
         parsed = text ? JSON.parse(text) : {};

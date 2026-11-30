@@ -615,7 +615,9 @@ export interface EnrollInClassInput {
    *  `capabilities.classWaitlist`; without it a full class throws `CONFLICT`
    *  whatever this says. Defaults to false. */
   allowWaitlist?: boolean;
-  /** Honored when `capabilities.idempotency` is true. */
+  /** Accepted for symmetry with `CreateBookingInput`, but no adapter forwards a
+   *  key for an enrolment today, so it does not make a replay safe: `withRetry`
+   *  retries `enrollInClass` only with `unsafeRetryCreates`. */
   idempotencyKey?: string;
   notes?: string;
 }
@@ -760,7 +762,8 @@ export type CredsInput<T> = T | (() => T | Promise<T>);
 export interface ClientOptions {
   /** Inject a custom fetch (testing, proxies, non-global-fetch runtimes). */
   fetch?: typeof fetch;
-  /** Per-request timeout in ms. Default 15000. */
+  /** Per-request timeout in ms, covering the response body as well as the
+   *  headers. Default 15000. `0` or `Infinity` disables the timeout. */
   timeoutMs?: number;
   /** Override the provider base URL (sandbox / self-hosted / regional hosts). */
   baseUrl?: string;

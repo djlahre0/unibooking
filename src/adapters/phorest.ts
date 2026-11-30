@@ -10,6 +10,7 @@ import type {
 import {
   asArray,
   asRecord,
+  basicAuth,
   bookingsWithinRange,
   decimalToMinorUnits,
   defineAdapter,
@@ -71,16 +72,6 @@ function splitUtc(instant: string): { date: string; time: string } {
 /** RFC3339-with-offset -> UTC `Z` (Phorest request bodies want UTC ISO-8601). */
 function toUtcZ(instant: string): string {
   return new Date(instant).toISOString().replace(/\.\d{3}Z$/, 'Z');
-}
-
-/** Basic auth over credentials that may contain non-Latin-1 characters (Phorest
- *  passwords are user-chosen). `btoa` throws above U+00FF, so base64 the UTF-8
- *  bytes instead of the code points. */
-function basicAuth(username: string, password: string): string {
-  const bytes = new TextEncoder().encode(`${username}:${password}`);
-  let binary = '';
-  for (const b of bytes) binary += String.fromCharCode(b);
-  return btoa(binary);
 }
 
 function mapStatus(a: any): BookingStatus {
@@ -258,10 +249,18 @@ async function findOrCreateClient(
   customer: Customer,
 ): Promise<string> {
   if (customer.id) return customer.id;
-  if (customer.email) {
+  // The client list filters by `email` or by `phone` (the mobile number), so a
+  // phone-only customer is looked up too instead of being created again on
+  // every booking.
+  const lookup = customer.email
+    ? { email: customer.email }
+    : customer.phone
+      ? { phone: customer.phone }
+      : undefined;
+  if (lookup) {
     const res = await http.request(c, {
       path: businessPath(c, 'client'),
-      query: { email: customer.email, size: 1 },
+      query: { ...lookup, size: 1 },
     });
     const found = embedded(res)[0];
     if (found?.clientId) return String(found.clientId);

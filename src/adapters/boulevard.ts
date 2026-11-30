@@ -2,6 +2,7 @@ import type { Booking, BookingStatus, Customer, CustomerRecord, Service, Staff }
 import {
   asArray,
   asRecord,
+  basicAuth,
   defineAdapter,
   probeConnection,
   reqString,
@@ -9,7 +10,7 @@ import {
 } from '../adapter-kit';
 import type { HttpContext } from '../http';
 import { UnibookingError, type ErrorCode } from '../errors';
-import { assertValidRange, parseOffsetMinutes } from '../time';
+import { assertValidRange, parseOffsetMinutes, wallClockIn } from '../time';
 import { base64ToBytes, hmacSha256BytesBase64 } from '../crypto';
 
 /**
@@ -37,7 +38,8 @@ import { base64ToBytes, hmacSha256BytesBase64 } from '../crypto';
  * Reads are UTC (`DateTime`); booking-flow writes are `NaiveDateTime`: local
  * wall-clock with no offset, resolved against the location's zone. Sending a
  * `Z`-suffixed instant to a `NaiveDateTime` field would be read as local time and
- * silently shift the booking.
+ * silently shift the booking, so outgoing instants are converted to the
+ * location's wall clock first (see `timezone` below).
  */
 export type BoulevardCredentials = {
   businessId: string;
@@ -45,6 +47,14 @@ export type BoulevardCredentials = {
   locationId: string;
   apiKey: string;
   apiSecret: string;
+  /** The location's IANA zone (e.g. `America/Los_Angeles`). Booking writes and
+   *  reschedule searches speak the location's wall clock, so every outgoing
+   *  instant is converted into this zone (DST-correct) before it is sent.
+   *  Optional: when absent, the adapter reads the location's own `tz` once per
+   *  call that needs it (one extra GraphQL request), and setting it skips that
+   *  lookup. Only if neither is available is the caller's own offset used as
+   *  the location's wall clock. */
+  timezone?: string;
 };
 
 const BASE = 'https://dashboard.boulevard.io/api/2020-01/';
@@ -89,8 +99,9 @@ const BOOKING_COMPLETE = `mutation BookingComplete($input: BookingCompleteInput!
   }
 }`;
 
-// Returns `[AppointmentRescheduleAvailableTimesPayload]`: a list, one payload
-// per bookable service, each carrying its own availableTimes.
+// The schema types the field as ONE `AppointmentRescheduleAvailableTimesPayload`
+// (every published version: 2020-01, 2026-06, unstable). The reader below also
+// accepts a list of payloads, the shape this adapter used to assume.
 const RESCHEDULE_AVAILABLE_TIMES = `mutation RescheduleTimes($input: AppointmentRescheduleAvailableTimesInput!) {
   appointmentRescheduleAvailableTimes(input: $input) {
     availableTimes { bookableTimeId startTime }
@@ -109,8 +120,19 @@ const CANCEL_APPOINTMENT = `mutation CancelAppointment($input: CancelAppointment
   cancelAppointment(input: $input) { appointment { id state cancelled } }
 }`;
 
-const FIND_CLIENTS = `query FindClients($emails: [String!]) {
-  clients(first: 1, emails: $emails) { edges { node { id } } }
+/** `query` is the QueryString DSL; the clients connection documents
+ *  `mobilePhone` as one of its filterable fields. */
+const FIND_CLIENTS = `query FindClients($emails: [String!], $query: QueryString) {
+  clients(first: 1, emails: $emails, query: $query) { edges { node { id } } }
+}`;
+
+const GET_CLIENT = `query GetClient($id: ID!) {
+  client(id: $id) { id firstName lastName email mobilePhone }
+}`;
+
+/** `Location.tz` is `Tz!`: the IANA zone NaiveDateTime writes are read in. */
+const LOCATION_TZ = `query LocationTz($id: ID!) {
+  location(id: $id) { tz }
 }`;
 
 /** Only the fields createClient itself takes, so the query asks for nothing
@@ -164,9 +186,10 @@ function mapStatus(state: unknown, cancellationReason: unknown): BookingStatus {
   }
 }
 
-/** Wall-clock time as written in the caller's own offset, with the offset
- *  dropped: Boulevard's `NaiveDateTime` form. */
-function toNaiveDateTime(iso: string): string {
+/** Boulevard's `NaiveDateTime` form: the instant's wall clock in the location's
+ *  `zone`, offset dropped. With no zone known, the wall clock as written in the
+ *  caller's own offset (correct only when that is the location's offset). */
+function toNaiveDateTime(iso: string, zone: string | undefined): string {
   const ms = Date.parse(iso);
   if (Number.isNaN(ms)) {
     throw new UnibookingError({
@@ -175,18 +198,40 @@ function toNaiveDateTime(iso: string): string {
       message: `not a parseable timestamp: ${iso}`,
     });
   }
+  if (zone !== undefined) {
+    const local = wallClockIn(iso, zone);
+    if (local === undefined) {
+      throw new UnibookingError({
+        provider: 'boulevard',
+        code: 'INVALID_INPUT',
+        message: `unknown location time zone: ${zone}`,
+      });
+    }
+    return local;
+  }
   const offset = parseOffsetMinutes(iso) ?? 0;
   return new Date(ms + offset * 60_000).toISOString().slice(0, 19);
 }
 
-/** `yyyy-mm-dd` in the caller's own offset. */
-function toDate(iso: string): string {
-  return toNaiveDateTime(iso).slice(0, 10);
+/** `yyyy-mm-dd` of the same wall clock. */
+function toDate(iso: string, zone: string | undefined): string {
+  return toNaiveDateTime(iso, zone).slice(0, 10);
 }
 
 /** QueryString is a text DSL: apostrophes inside values must be backslash-escaped. */
 function q(value: string): string {
   return `'${value.replace(/'/g, "\\'")}'`;
+}
+
+function toCustomerRecord(n: any): CustomerRecord {
+  const name = [n.firstName, n.lastName].filter(Boolean).join(' ');
+  return {
+    id: reqString(String(n.id ?? ''), 'boulevard', 'client.id'),
+    ...(name ? { name } : {}),
+    ...(n.email ? { email: String(n.email) } : {}),
+    ...(n.mobilePhone ? { phone: String(n.mobilePhone) } : {}),
+    raw: n,
+  };
 }
 
 function customerOf(client: any): Customer | undefined {
@@ -345,22 +390,78 @@ async function findOrCreateClient(
   customer: Customer,
 ): Promise<string> {
   if (customer.id) return customer.id;
-  if (customer.email) {
-    // `clients` takes `emails: [String!]`, not a scalar `email`.
-    const data = await gql(http, c, FIND_CLIENTS, { emails: [customer.email] });
+  const [first, ...rest] = (customer.name ?? '').trim().split(/\s+/).filter(Boolean);
+  if (!first && !customer.email && !customer.phone) {
+    throw new UnibookingError({
+      provider: 'boulevard',
+      code: 'INVALID_INPUT',
+      message: 'Boulevard needs a name, email or phone to find or create a client',
+    });
+  }
+  // `clients` takes `emails: [String!]`, not a scalar `email`. Without an
+  // email, the phone is the identity: matching on it is what stops a
+  // phone-only customer becoming a new client on every booking.
+  const lookup = customer.email
+    ? { emails: [customer.email] }
+    : customer.phone
+      ? { query: `mobilePhone = ${q(customer.phone)}` }
+      : undefined;
+  if (lookup) {
+    const data = await gql(http, c, FIND_CLIENTS, lookup);
     const node = data?.clients?.edges?.filter(Boolean)?.[0]?.node;
     if (node?.id) return String(node.id);
   }
-  const [first, ...rest] = (customer.name ?? 'Guest').trim().split(/\s+/);
+  // CreateClientInput's firstName and lastName are both nullable: send only
+  // what the caller gave rather than writing a made-up surname into the
+  // salon's client record.
   const data = await gql(http, c, CREATE_CLIENT, {
     input: {
-      firstName: first ?? 'Guest',
-      lastName: rest.join(' ') || 'Guest',
+      ...(first ? { firstName: first } : {}),
+      ...(rest.length > 0 ? { lastName: rest.join(' ') } : {}),
       ...(customer.email ? { email: customer.email } : {}),
       ...(customer.phone ? { mobilePhone: customer.phone } : {}),
     },
   });
   return reqString(String(data?.createClient?.client?.id ?? ''), 'boulevard', 'client.id');
+}
+
+/** The location's zone: the credential's when given, else `Location.tz` (one
+ *  GraphQL read; each method calls this at most once). Undefined when neither
+ *  is available, including when the live schema rejects `tz` (see below). */
+async function locationZone(
+  http: HttpContext<BoulevardCredentials>,
+  c: BoulevardCredentials,
+): Promise<string | undefined> {
+  if (c.timezone) return c.timezone;
+  let data: any;
+  try {
+    data = await gql(http, c, LOCATION_TZ, { id: c.locationId });
+  } catch (e) {
+    // `Location.tz` is taken from the schema Boulevard's developer portal
+    // embeds, not checked against a live account. If the live schema refuses
+    // the document, book as before (the caller's own offset) instead of
+    // failing every booking. Anything else (auth, permission, throttling, a
+    // transport failure or 5xx) is still reported.
+    if (rejectsQuery(e)) return undefined;
+    throw e;
+  }
+  const tz = data?.location?.tz;
+  return typeof tz === 'string' && tz ? tz : undefined;
+}
+
+/**
+ * Whether the server refused the `location { tz }` document itself. A
+ * validation error maps to INVALID_INPUT when the server tags it so (Apollo's
+ * GRAPHQL_VALIDATION_FAILED, or an HTTP 400/422), but the plain wording
+ * (graphql-js / Absinthe "Cannot query field", graphql-ruby "Field 'tz' doesn't
+ * exist") falls through `gqlErrorCode` to UPSTREAM, so a GraphQL-level UPSTREAM
+ * (HTTP 200, no status) that names the field counts too. An unrelated
+ * GraphQL-level UPSTREAM may be transient and is not swallowed.
+ */
+function rejectsQuery(e: unknown): boolean {
+  if (!(e instanceof UnibookingError)) return false;
+  if (e.code === 'INVALID_INPUT') return true;
+  return e.code === 'UPSTREAM' && e.httpStatus === undefined && /\btz\b/.test(e.message);
 }
 
 async function getAppointment(
@@ -421,7 +522,7 @@ export const boulevard = defineAdapter<BoulevardCredentials>({
     const payload = `blvd-admin-v1${c.businessId}${timestamp}`;
     const mac = await hmacSha256BytesBase64(base64ToBytes(c.apiSecret), payload);
     const token = `${mac}${payload}`;
-    return { headers: { authorization: `Basic ${btoa(`${c.apiKey}:${token}`)}` } };
+    return { headers: { authorization: `Basic ${basicAuth(c.apiKey, token)}` } };
   },
   build: (http) => ({
     // Both catalogs are Relay connections, paged with first/after exactly like
@@ -515,6 +616,9 @@ export const boulevard = defineAdapter<BoulevardCredentials>({
         input.staffId,
         'a staffId: bookingComplete requires bookWithStaffId',
       );
+      // Resolved before any write, so an unusable zone fails the call before a
+      // client record is created for it.
+      const startTime = toNaiveDateTime(input.range.start, await locationZone(http, c));
       let clientId = input.customer?.id;
       if (
         clientId === undefined &&
@@ -530,7 +634,7 @@ export const boulevard = defineAdapter<BoulevardCredentials>({
         input: {
           locationId: c.locationId,
           clientId,
-          startTime: toNaiveDateTime(input.range.start),
+          startTime,
           ...input.providerOptions,
         },
       });
@@ -606,21 +710,22 @@ export const boulevard = defineAdapter<BoulevardCredentials>({
       if (input.range) {
         // Reschedule is two-step: a bookableTimeId can only come from
         // appointmentRescheduleAvailableTimes: it is opaque and not constructible.
+        // `date` is a location-local day. With the location's zone known it is
+        // computed there and `tz` is left null, which the schema defines as
+        // the location's zone: so the day searched is the right one whether
+        // Boulevard reads `date` in `tz` or in the location's zone. Matches
+        // are DateTimes and compared as instants, so `tz` changes nothing else.
+        const zone = await locationZone(http, c);
         const times = await gql(http, c, RESCHEDULE_AVAILABLE_TIMES, {
           input: {
             appointmentId: id,
-            date: toDate(input.range.start),
-            ...(input.range.timezone ? { tz: input.range.timezone } : {}),
+            date: toDate(input.range.start, zone),
+            ...(zone === undefined && input.range.timezone ? { tz: input.range.timezone } : {}),
           },
         });
-        // The field is a LIST of payloads (one per bookable service); reading
-        // `.availableTimes` off the list itself yields undefined, which made every
-        // reschedule fail with a spurious CONFLICT.
-        const available = asArray(
-          times?.appointmentRescheduleAvailableTimes,
-          'boulevard',
-          'appointmentRescheduleAvailableTimes',
-        ).flatMap((payload: any) =>
+        const field = times?.appointmentRescheduleAvailableTimes;
+        const payloads = Array.isArray(field) ? field : field == null ? [] : [field];
+        const available = payloads.flatMap((payload: any) =>
           asArray(payload?.availableTimes, 'boulevard', 'availableTimes'),
         );
         const wanted = Date.parse(input.range.start);
@@ -744,9 +849,24 @@ export const boulevard = defineAdapter<BoulevardCredentials>({
         return findOrCreateClient(http, c, customer);
       },
 
+      // `client(id:)` is a direct lookup. defineAdapter's fallback walk of
+      // `list` stops after a bounded number of pages, so it reported a real
+      // client as NOT_FOUND at any business with more clients than that.
+      get: async (id) => {
+        const c = await http.resolve();
+        const data = await gql(http, c, GET_CLIENT, { id });
+        if (data?.client == null) {
+          throw new UnibookingError({
+            provider: 'boulevard',
+            code: 'NOT_FOUND',
+            message: `client ${id} not found`,
+          });
+        }
+        return toCustomerRecord(data.client);
+      },
+
       // The same `clients` connection findOrCreate searches; email is its own
-      // filter, phone filters each page. `get` comes from defineAdapter's
-      // bounded walk of this list.
+      // filter, phone filters each page.
       list: async (query) => {
         const c = await http.resolve();
         const data = await gql(http, c, LIST_CLIENTS, {
@@ -758,16 +878,7 @@ export const boulevard = defineAdapter<BoulevardCredentials>({
         let customers = asArray(conn.edges ?? [], 'boulevard', 'clients.edges')
           .map((e: any) => e?.node)
           .filter(Boolean)
-          .map((n: any): CustomerRecord => {
-            const name = [n.firstName, n.lastName].filter(Boolean).join(' ');
-            return {
-              id: reqString(String(n.id ?? ''), 'boulevard', 'client.id'),
-              ...(name ? { name } : {}),
-              ...(n.email ? { email: String(n.email) } : {}),
-              ...(n.mobilePhone ? { phone: String(n.mobilePhone) } : {}),
-              raw: n,
-            };
-          });
+          .map(toCustomerRecord);
         if (query?.phone) customers = customers.filter((x) => x.phone === query.phone);
         const end = conn.pageInfo?.endCursor;
         return {

@@ -150,6 +150,33 @@ function ZoneField({ idPrefix, zone }: { idPrefix: string; zone: CalendarZone | 
  * time with no date (it would simply be dropped). Called inside `wrap`, which
  * shows the message as the call's result.
  */
+/** The Advanced box's `providerOptions`: blank is none; anything else must be
+ *  a JSON object, reported as a result rather than sent. */
+function providerOptionsOf(
+  fd: FormData,
+): { ok: true; value?: Record<string, unknown> } | { ok: false; result: ActionResult } {
+  const text = ((fd.get('providerOptions') as string) ?? '').trim();
+  if (!text) return { ok: true };
+  try {
+    const value: unknown = JSON.parse(text);
+    if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      return { ok: true, value: value as Record<string, unknown> };
+    }
+  } catch {
+    // reported below
+  }
+  return {
+    ok: false,
+    result: {
+      ok: false,
+      error: {
+        code: 'INVALID_INPUT',
+        message: 'Provider options must be a JSON object, e.g. {"admin": true}.',
+      },
+    },
+  };
+}
+
 function pickedInstant(
   fd: FormData,
   name: string,
@@ -240,8 +267,10 @@ export default function BookingsTab({
                 // offset, so the provider gets an unambiguous range.
                 wrap(
                   'booking',
-                  () =>
-                    callCreateBooking(selectedProvider, conn, {
+                  async () => {
+                    const options = providerOptionsOf(fd);
+                    if (!options.ok) return options.result;
+                    return callCreateBooking(selectedProvider, conn, {
                       title: fd.get('title') as string,
                       start: pickedInstant(fd, 'start', 'Start', zone),
                       end: pickedInstant(fd, 'end', 'End', zone),
@@ -249,8 +278,11 @@ export default function BookingsTab({
                       staffId: (fd.get('staffId') as string) || undefined,
                       customerName: (fd.get('customerName') as string) || undefined,
                       customerEmail: (fd.get('customerEmail') as string) || undefined,
+                      customerPhone: (fd.get('customerPhone') as string) || undefined,
                       idempotencyKey: (fd.get('idempotencyKey') as string) || undefined,
-                    }),
+                      ...(options.value ? { providerOptions: options.value } : {}),
+                    });
+                  },
                   setBookingResult,
                 );
               }}
@@ -338,7 +370,36 @@ export default function BookingsTab({
                     placeholder="jane@example.com"
                   />
                 </div>
+                <div className="form-group">
+                  <label className="form-label" htmlFor="bk-customer-phone">
+                    Customer Phone
+                  </label>
+                  <input
+                    id="bk-customer-phone"
+                    name="customerPhone"
+                    type="tel"
+                    className="form-input"
+                    placeholder="+1 555 0100"
+                  />
+                </div>
               </div>
+              <details className="form-group">
+                <summary className="form-label">Advanced</summary>
+                <label className="form-label" htmlFor="bk-provider-options">
+                  Provider options (JSON, optional)
+                </label>
+                <textarea
+                  id="bk-provider-options"
+                  name="providerOptions"
+                  className="form-input"
+                  rows={2}
+                  placeholder='{"admin": true}'
+                />
+                <small className="form-hint">
+                  Provider-specific fields, passed as <code>providerOptions</code>: for example{' '}
+                  <code>{'{"admin": true}'}</code> books Acuity as an admin.
+                </small>
+              </details>
               <button
                 className="btn btn-primary"
                 type="submit"

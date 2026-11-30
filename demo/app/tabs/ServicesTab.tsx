@@ -320,7 +320,7 @@ export default function ServicesTab(props: ServicesTabProps) {
                         </button>
                       ) : canWrite ? (
                         <span className="cal-muted">
-                          {label} can&apos;t delete services; set Status to Inactive instead.
+                          {label}{' '}can&apos;t delete services; set Status to Inactive instead.
                         </span>
                       ) : null}
                     </div>

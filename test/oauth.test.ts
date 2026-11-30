@@ -344,7 +344,8 @@ describe('withAutoRefresh', () => {
       oauth,
       tokens: {
         accessToken: 'old',
-        refreshToken: 'rt',
+        // Its own grant: the unsaved refresh stays in the process-wide hand-off.
+        refreshToken: 'rt-never-saved',
         expiresAt: new Date(FIXED).toISOString(),
         raw: {},
       },

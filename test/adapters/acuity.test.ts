@@ -81,7 +81,16 @@ runConformance({
       method: 'GET',
       path: '/api/v1/availability/times',
       reply: [{ time: '2026-07-20T15:00:00-0700' }],
-      run: (c) => c.searchAvailability({ range: RANGE, serviceId: '12', durationMinutes: 45 }),
+      run: (c) => {
+        // Acuity reads `date` in the account's timezone, so the day either side
+        // of the range is asked for too; nothing is available on those here.
+        (getGlobalDispatcher() as MockAgent)
+          .get('https://acuityscheduling.com')
+          .intercept({ path: (p) => p.startsWith('/api/v1/availability/times'), method: 'GET' })
+          .reply(200, '[]', { headers: { 'content-type': 'application/json' } })
+          .times(2);
+        return c.searchAvailability({ range: RANGE, serviceId: '12', durationMinutes: 45 });
+      },
       check: (slots) => {
         expect(slots).toHaveLength(1);
         expect(slots[0].start).toBe('2026-07-20T15:00:00-07:00');
@@ -146,6 +155,17 @@ describe('acuity: status, timezone, validation, and update mapping', () => {
         method: 'GET',
       })
       .reply(200, JSON.stringify([{ time: '2026-07-21T10:00:00-0700' }]), { headers: H });
+    // The day either side is asked for too (Acuity reads `date` in the
+    // account's timezone); nothing is available on those here.
+    pool
+      .intercept({
+        path: (p) =>
+          p.startsWith('/api/v1/availability/times') &&
+          (p.includes('2026-07-19') || p.includes('2026-07-22')),
+        method: 'GET',
+      })
+      .reply(200, '[]', { headers: H })
+      .times(2);
 
     const client = acuity({ userId: 'u', apiKey: 'k' });
     const slots = await client.searchAvailability({
@@ -255,7 +275,7 @@ describe('acuity: status, timezone, validation, and update mapping', () => {
     expect(path).toContain('admin=true');
   });
 
-  it('createBooking sends admin=true only when a staffId (calendarID) is present', async () => {
+  it('createBooking does not send admin=true on its own, with or without a staffId', async () => {
     const pool = agent.get('https://acuityscheduling.com');
     const paths: string[] = [];
     pool
@@ -270,7 +290,7 @@ describe('acuity: status, timezone, validation, and update mapping', () => {
       )
       .times(2);
     const client = acuity({ userId: 'u', apiKey: 'k' });
-    // With staffId → admin bypass (needs the calendarID admin mode requires).
+    // With staffId → still client mode: admin would bypass availability checks.
     await client.createBooking({
       title: 'x',
       range: RANGE,
@@ -285,7 +305,7 @@ describe('acuity: status, timezone, validation, and update mapping', () => {
       serviceId: '12',
       customer: { name: 'A B', email: 'a@b.com' },
     });
-    expect(paths[0]).toContain('admin=true');
+    expect(paths[0]).not.toContain('admin=true');
     expect(paths[1]).not.toContain('admin=true');
   });
 });

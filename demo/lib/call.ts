@@ -274,7 +274,10 @@ export function callCreateBooking(
     staffId?: string;
     customerName?: string;
     customerEmail?: string;
+    customerPhone?: string;
     idempotencyKey?: string;
+    /** Provider-specific fields, e.g. `{ admin: true }` for Acuity. */
+    providerOptions?: Record<string, unknown>;
   },
 ): Promise<ActionResult> {
   return run(providerId, conn, 'createBooking', input);

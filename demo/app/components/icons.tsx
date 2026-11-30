@@ -310,6 +310,14 @@ export const XIcon = (p: P) => (
   </Icon>
 );
 
+export const CoffeeIcon = (p: P) => (
+  <Icon {...p}>
+    <path d="M17 9h1.5a2.5 2.5 0 0 1 0 5H17" />
+    <path d="M4 9h13v5a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5V9Z" />
+    <path d="M8 2.5v3M12.5 2.5v3" />
+  </Icon>
+);
+
 /* ─── Brand marks (filled, not stroked) ─── */
 export const GitHubIcon = ({ size = 18 }: P) => (
   <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">

@@ -81,7 +81,7 @@ await disconnect('acme', 'google', store);
 
       <Callout type="warning" title="Encrypt at rest, and never cache across tenants">
         Tokens and fields are live credentials: encrypt them with your platform&apos;s KMS or{' '}
-        <code>node:crypto</code> and a key from your environment. <code>connectionFor</code> returns
+        <code>node:crypto</code> and a key from your environment. <code>connectionFor</code>{' '}returns
         a fresh client every call on purpose: a cache keyed wrong hands one tenant another&apos;s
         credentials.
       </Callout>

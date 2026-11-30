@@ -1,4 +1,5 @@
 import { makeClient, PROXY_PROVIDERS } from '@/lib/providers';
+import { serverFetchFor } from '@/lib/server-fetch';
 import { dispatch, OPS, type Op } from '@/lib/dispatch';
 import { serializeError, type ActionResult } from '@/lib/result';
 import { assertSafeCalendarUrl } from '@/lib/validate-caldav';
@@ -128,7 +129,7 @@ export async function POST(req: Request): Promise<Response> {
 
   // 8. Run the adapter and normalize the result.
   try {
-    const client = makeClient(provider, credentials, resolvedBaseUrl);
+    const client = makeClient(provider, credentials, resolvedBaseUrl, serverFetchFor(provider));
     const data = await dispatch(client, op as Op, args);
     return reply({ ok: true, data });
   } catch (e) {

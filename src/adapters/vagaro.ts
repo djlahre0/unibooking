@@ -313,6 +313,21 @@ export const vagaro = defineAdapter<VagaroCredentials>({
               : `Vagaro appointment status is not writable (cannot set "${input.status}")`,
         });
       }
+      // `startTime` is required on every PUT, but it is the one field that cannot
+      // be backfilled: reads are UTC, writes are business-local (see the module
+      // header) and the location's offset is not known here, so writing the
+      // fetched 22:00Z back as 22:00 local moved the appointment on every
+      // title-, note- or staff-only update. The caller has to say where it sits.
+      // (A `providerOptions.startTime` is the caller's own local wall clock and
+      // is merged into the body below, so it is accepted in place of a range.)
+      if (!input.range && input.providerOptions?.startTime === undefined) {
+        throw new UnibookingError({
+          provider: 'vagaro',
+          code: 'INVALID_INPUT',
+          message:
+            'Vagaro updateBooking requires a range: reads are UTC but writes are business-local, so the current start time cannot be written back; pass range in the business-local offset',
+        });
+      }
       const c = await http.resolve();
       // Update is full-replace: serviceId, serviceProviderId, appointmentType and
       // startTime are all required on every call, so backfill from current state.
@@ -320,7 +335,6 @@ export const vagaro = defineAdapter<VagaroCredentials>({
       // required field, so fail fast instead.
       const current = await fetchAppointment(http, c, id);
       const raw = asRecord(current.raw, 'vagaro', 'appointment');
-      const startIso = input.range?.start ?? current.range.start;
       await http.request(c, {
         method: 'PUT',
         path: apiPath(c, `appointments/${enc(id)}`),
@@ -338,7 +352,7 @@ export const vagaro = defineAdapter<VagaroCredentials>({
             typeof raw.eventType === 'string' && raw.eventType.toLowerCase() === 'class'
               ? 'class'
               : 'appointment',
-          startTime: toVagaroLocal(startIso),
+          ...(input.range ? { startTime: toVagaroLocal(input.range.start) } : {}),
           // createBooking maps title to appointmentNote; update must not drop it.
           // (`notify` has no equivalent field and is ignored, as the canonical
           // type allows.)
@@ -388,8 +402,13 @@ export const vagaro = defineAdapter<VagaroCredentials>({
       });
       const rows = asArray((res as any)?.data, 'vagaro', 'appointments');
       // The endpoint takes no date window: it returns the customer's whole
-      // history, so trim to the instants the caller actually asked for.
-      const bookings = bookingsWithinRange(rows.map(toBooking), query.range);
+      // history, so trim to the instants the caller actually asked for. It
+      // takes no staff filter either (that history spans every staff member),
+      // so `staffId` is applied to the page here; paging below still follows
+      // the unfiltered rows, so an emptied page keeps its token.
+      const bookings = bookingsWithinRange(rows.map(toBooking), query.range).filter(
+        (b) => query.staffId === undefined || b.staffId === query.staffId,
+      );
       // No pagination envelope exists: page numerically until a short page, and
       // only when a real page size was asked for. Falling back to `rows.length`
       // made `rows.length >= pageSize` true on every non-empty page, so a caller

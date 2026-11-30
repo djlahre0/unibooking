@@ -149,10 +149,17 @@ const fail = (provider: ProviderId, code: 'AUTH' | 'INVALID_INPUT', message: str
  */
 function missingFields(provider: ProviderId, fields: Record<string, string>): string {
   const perSet = PROVIDER_CREDENTIALS[provider].map((set) => {
-    const missing = set.fields.filter((f) => f.required && !fields[f.key]).map((f) => f.key);
+    const missing = set.fields
+      .filter((f) => f.required && !hasValue(fields[f.key]))
+      .map((f) => f.key);
     return `${set.kind}: needs ${missing.join(', ')}`;
   });
   return perSet.join('; or ');
+}
+
+/** The presence rule `matchCredentialSet` applies: a non-blank string. */
+function hasValue(v: unknown): v is string {
+  return typeof v === 'string' && v.trim() !== '';
 }
 
 export interface ConnectionOptions {
@@ -171,9 +178,12 @@ export interface ConnectionOptions {
  *
  * For an OAuth provider with a refresh token, credentials resolve through
  * `withAutoRefresh`, so an expiring token is refreshed and written back
- * through `store.put` **before** the request goes out. A failed write aborts
- * the request rather than proceeding with tokens the store never received:
- * that ordering is what stops a refresh token being lost permanently.
+ * through `store.put` **before** the request goes out. A failed write (after a
+ * few quick retries) aborts the request rather than proceeding with tokens the
+ * store never received: that ordering is what stops a refresh token being lost
+ * permanently. The refreshed tokens are then handed to the next client built
+ * in this process for the same stored grant, which writes them in turn instead
+ * of spending the old refresh token again (see `withAutoRefresh`).
  *
  * A fresh client is returned per call. There is deliberately no cross-tenant
  * cache: a cache keyed wrong hands one tenant another's credentials, and the
@@ -181,8 +191,13 @@ export interface ConnectionOptions {
  */
 export async function connectionFor(opts: ConnectionOptions): Promise<BookingClient> {
   const { tenantId, provider, store, app, clientOptions } = opts;
+  // Own properties only: `provider` is caller input at runtime, and a plain
+  // index finds `constructor` or `toString` on Object.prototype and takes it
+  // for a provider's wiring.
+  if (!Object.hasOwn(WIRING, provider)) {
+    fail(provider, 'INVALID_INPUT', `Unknown provider '${String(provider)}'.`);
+  }
   const wiring = WIRING[provider];
-  if (!wiring) fail(provider, 'INVALID_INPUT', `Unknown provider '${String(provider)}'.`);
 
   const record = await store.get(tenantId, provider);
   if (!record) {
@@ -196,8 +211,12 @@ export async function connectionFor(opts: ConnectionOptions): Promise<BookingCli
   const tokens = record!.tokens;
 
   // Tokens live in their own field on the record; fold the access token into
-  // the credential object under whichever key this provider expects.
-  if (tokens?.accessToken && wiring.tokenField) fields[wiring.tokenField] ??= tokens.accessToken;
+  // the credential object under whichever key this provider expects. The
+  // stored token wins over a copy left in `fields`, which is stale once the
+  // tokens have been refreshed.
+  if (wiring.tokenField && hasValue(tokens?.accessToken)) {
+    fields[wiring.tokenField] = tokens.accessToken;
+  }
 
   const set: CredentialSet | undefined = matchCredentialSet(provider, fields);
   if (!set) {
@@ -229,8 +248,14 @@ export async function connectionFor(opts: ConnectionOptions): Promise<BookingCli
   const creds = withAutoRefresh<ProviderCredentials>({
     oauth: wiring.oauth(app!),
     tokens,
+    // Re-read the record and replace only its tokens: anything else on it
+    // (`calendarId`, `locationId`…) may have been edited since this client
+    // was built, and writing back the copy loaded then would undo that.
     onRefresh: async (next) => {
-      await store.put(tenantId, provider, { ...record!, tokens: next });
+      const latest = await store.get(tenantId, provider);
+      // Disconnected meanwhile: writing would bring the connection back.
+      if (!latest) fail(provider, 'AUTH', `No stored connection for this tenant and ${provider}.`);
+      await store.put(tenantId, provider, { ...latest!, tokens: next });
     },
     toCreds: (t) => ({ ...fields, [wiring.tokenField!]: t.accessToken }) as ProviderCredentials,
   });
