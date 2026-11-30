@@ -325,7 +325,18 @@ export const bookeo = defineAdapter<BookeoCredentials>({
               }),
         },
       });
-      const bookings = asArray(res?.data, 'bookeo', 'bookings.data').map(toBooking);
+      // GET /bookings filters only by time, productId and includeCanceled, so a
+      // customer filter has to be applied to each page here. The Booking's own
+      // `customerId` is set even when the customer is not expanded. Keep the
+      // page token even when a page filters down to nothing: the matches may be
+      // on a later page.
+      const bookings = asArray(res?.data, 'bookeo', 'bookings.data')
+        .filter(
+          (b: any) =>
+            !query.customerId ||
+            String(b?.customerId ?? b?.customer?.id ?? '') === query.customerId,
+        )
+        .map(toBooking);
       const info = res?.info;
       const next =
         info &&

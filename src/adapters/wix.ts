@@ -11,6 +11,7 @@ import type {
 import {
   asArray,
   asRecord,
+  bookingsWithinRange,
   decimalToMinorUnits,
   defineAdapter,
   probeConnection,
@@ -19,7 +20,7 @@ import {
 } from '../adapter-kit';
 import type { HttpContext } from '../http';
 import { UnibookingError } from '../errors';
-import { assertValidRange, formatWithOffset } from '../time';
+import { assertValidRange, formatWithOffset, isInstant, zonedToInstant } from '../time';
 import { localToInstant, zoneOffsetMinutes } from '../tz';
 
 /**
@@ -53,6 +54,12 @@ function toLocalWallClock(instant: string, tz: string): string {
   const epoch = Date.parse(instant);
   const offsetMin = zoneOffsetMinutes(tz, new Date(epoch)) ?? 0;
   return formatWithOffset(epoch, offsetMin).replace(/(Z|[+-]\d{2}:\d{2})$/, '');
+}
+
+/** A canonical instant written in UTC (`Z`), as Wix requires of date filters.
+ *  Milliseconds survive when there are any. */
+function toUtc(instant: string): string {
+  return new Date(Date.parse(instant)).toISOString().replace('.000Z', 'Z');
 }
 
 function mapStatus(s: unknown): BookingStatus {
@@ -143,16 +150,57 @@ function customerOf(b: Record<string, any>): Customer | undefined {
   };
 }
 
+/** A slot time to WRITE. Wix documents slot times as local time strings read
+ *  with `slot.timezone`, and also accepts them with an offset: so when a
+ *  timezone is sent, the instant goes out as that zone's own wall clock with
+ *  its offset, which names the same moment whichever way Wix reads it. With no
+ *  timezone, the caller's instant is sent as given. */
+function slotTime(instant: string, timezone: string | undefined): string {
+  if (!timezone) return instant;
+  const ms = Date.parse(instant);
+  const offset = zoneOffsetMinutes(timezone, new Date(ms));
+  if (offset === null) {
+    throw new UnibookingError({
+      provider: 'wix',
+      code: 'INVALID_INPUT',
+      message: `unknown timezone "${timezone}": pass an IANA zone such as "America/Los_Angeles"`,
+    });
+  }
+  return formatWithOffset(ms, offset);
+}
+
+/** One end of a booking as an instant. Wix: "The top-level `startDate` and
+ *  `endDate` fields are UTC timestamps", while `bookedEntity.slot.startDate`/
+ *  `endDate` (a schedule's `firstSessionStart`/`lastSessionEnd`) are "local
+ *  time strings" in the entity's `timezone`. Read as-is, those named a wall
+ *  clock, not an instant, shifting every booking by the zone's offset. So take
+ *  the UTC field; failing that, the local one if it carries an offset, or
+ *  converted in `timezone`. Undefined when none of these places it. */
+function bookingInstant(utc: unknown, local: unknown, timezone: unknown): string | undefined {
+  if (typeof utc === 'string' && isInstant(utc)) return utc;
+  if (typeof local !== 'string') return undefined;
+  if (isInstant(local)) return local;
+  const wallClock = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?)(?:[.:]\d+)?$/.exec(local)?.[1];
+  if (wallClock === undefined || typeof timezone !== 'string' || !timezone) return undefined;
+  try {
+    return zonedToInstant(wallClock, timezone);
+  } catch {
+    return undefined; // unknown zone: no reading of the wall clock is safe
+  }
+}
+
 function toBooking(raw: unknown): Booking {
   const b = asRecord(raw, 'wix', 'booking');
   const slot = slotOf(b);
-  const start = slot?.startDate;
-  const end = slot?.endDate;
-  if (typeof start !== 'string' || typeof end !== 'string') {
+  const timezone = typeof slot?.timezone === 'string' && slot.timezone ? slot.timezone : undefined;
+  const start = bookingInstant(b.startDate, slot?.startDate ?? slot?.firstSessionStart, timezone);
+  const end = bookingInstant(b.endDate, slot?.endDate ?? slot?.lastSessionEnd, timezone);
+  if (start === undefined || end === undefined) {
     throw new UnibookingError({
       provider: 'wix',
       code: 'UPSTREAM',
-      message: 'booking is missing bookedEntity.slot start/end dates',
+      message:
+        'booking has no usable start/end: no UTC startDate/endDate, and the bookedEntity dates carry neither an offset nor a timezone',
     });
   }
   const entity = b.bookedEntity ?? {};
@@ -161,7 +209,7 @@ function toBooking(raw: unknown): Booking {
     id: reqString(String(b.id ?? ''), 'wix', 'booking.id'),
     provider: 'wix',
     title: typeof entity.title === 'string' && entity.title ? entity.title : 'Appointment',
-    range: { start, end },
+    range: { start, end, ...(timezone ? { timezone } : {}) },
     ...(slot?.resource?.id ? { staffId: String(slot.resource.id) } : {}),
     ...(slot?.serviceId ? { serviceId: String(slot.serviceId) } : {}),
     ...(customer ? { customer } : {}),
@@ -242,12 +290,19 @@ async function findOrCreateContact(
   customer: Customer,
 ): Promise<string> {
   if (customer.id) return customer.id;
-  // Contacts v4 queries emails through the `info.emails.email` path.
-  if (customer.email) {
+  // Contacts v4 queries emails through the `info.emails.email` path and phones
+  // through `info.phones.phone` (as `customers.list` does), so a phone-only
+  // customer is looked up too instead of being created again on every booking.
+  const filter = customer.email
+    ? { 'info.emails.email': customer.email }
+    : customer.phone
+      ? { 'info.phones.phone': customer.phone }
+      : undefined;
+  if (filter) {
     const search = await http.request(c, {
       method: 'POST',
       path: 'contacts/v4/contacts/query',
-      body: { query: { filter: { 'info.emails.email': customer.email } } },
+      body: { query: { filter } },
     });
     const found = asArray(search?.contacts, 'wix', 'contacts.query')[0];
     if (found?.id) return String(found.id);
@@ -280,7 +335,14 @@ async function queryExtendedBookings(
   const res = await http.request(c, {
     method: 'POST',
     path: 'bookings/bookings-reader/v2/extended-bookings/query',
-    body: { query: { filter, ...(cursorPaging ? { cursorPaging } : {}) } },
+    // "For following requests, specify the retrieved `cursorPaging.cursor`
+    // token and not `query.filter` or `query.sort`": the cursor carries them.
+    body: {
+      query: {
+        ...(cursorPaging?.cursor ? {} : { filter }),
+        ...(cursorPaging ? { cursorPaging } : {}),
+      },
+    },
   });
   const items = asArray(res?.extendedBookings, 'wix', 'extendedBookings');
   const bookings = items.map((e) => (e && typeof e.booking === 'object' ? e.booking : e));
@@ -312,7 +374,16 @@ async function currentRevision(
   id: string,
 ): Promise<string | number | undefined> {
   const { raw } = await queryExtendedBookings(http, c, { id });
-  return raw[0]?.revision;
+  // No such booking is not a provider fault. Say so, as `getBooking` does:
+  // left to `requireRevision` it surfaced as UPSTREAM, which `withRetry` re-runs.
+  if (!raw[0]) {
+    throw new UnibookingError({
+      provider: 'wix',
+      code: 'NOT_FOUND',
+      message: `booking ${id} not found`,
+    });
+  }
+  return raw[0].revision;
 }
 
 export const wix = defineAdapter<WixCredentials>({
@@ -368,8 +439,10 @@ export const wix = defineAdapter<WixCredentials>({
             // The endpoint returns ONLY service providers unless a
             // serviceProvider filter is present. Asking for both keeps
             // non-providers visible as `active: false` instead of vanishing:
-            // past bookings still reference them.
-            filter: { serviceProvider: { $in: [true, false] } },
+            // past bookings still reference them. Only on the first page:
+            // "Following requests use the cursor token and not `filter` or
+            // `sort`."
+            ...(query?.pageToken ? {} : { filter: { serviceProvider: { $in: [true, false] } } }),
           },
           // Without RESOURCE_DETAILS the resource sub-object is absent; we still
           // read the top-level `resourceId`, but requesting it keeps `raw`
@@ -444,6 +517,11 @@ export const wix = defineAdapter<WixCredentials>({
     },
     async createBooking(input) {
       assertValidRange(input.range, 'wix');
+      // Resolved before any request: an unknown zone must not leave a contact
+      // created behind an error.
+      const zone = input.range.timezone;
+      const slotStart = slotTime(input.range.start, zone);
+      const slotEnd = slotTime(input.range.end, zone);
       const c = await http.resolve();
       let contactId = input.customer?.id;
       if (
@@ -484,8 +562,9 @@ export const wix = defineAdapter<WixCredentials>({
               title: input.title,
               slot: {
                 ...(input.serviceId ? { serviceId: input.serviceId } : {}),
-                startDate: input.range.start,
-                endDate: input.range.end,
+                startDate: slotStart,
+                endDate: slotEnd,
+                ...(zone ? { timezone: zone } : {}),
                 ...(input.staffId ? { resource: { id: input.staffId } } : {}),
               },
             },
@@ -516,6 +595,46 @@ export const wix = defineAdapter<WixCredentials>({
     },
 
     async updateBooking(id, input) {
+      // The reschedule below writes no status and returns before the cancel
+      // branch, so a status given WITH a range was dropped while the booking
+      // moved: `{ range, status: 'cancelled' }` rescheduled a booking the caller
+      // asked to cancel. Refuse the pair before anything is sent.
+      if (input.range && input.status !== undefined) {
+        throw new UnibookingError({
+          provider: 'wix',
+          code: 'INVALID_INPUT',
+          message:
+            input.status === 'cancelled'
+              ? 'Wix cannot reschedule and cancel in one update; make two calls: updateBooking() with range alone, then cancelBooking() to cancel'
+              : `Wix updateBooking can only reschedule or cancel (cannot set "${input.status}"); pass range alone to reschedule`,
+        });
+      }
+      // Same rule for every other field: a reschedule sends only the new slot
+      // (range, staffId, serviceId) and a cancel only the revision, so anything
+      // else was dropped while the call reported success. `notify` may be
+      // ignored, as the canonical type allows; `allDay: false` is a timed
+      // booking, which is all Wix writes.
+      const cancels = !input.range && input.status === 'cancelled';
+      if (input.range || cancels) {
+        const dropped = [
+          ...(['title', 'description', 'location'] as const).filter((k) => input[k] !== undefined),
+          ...(input.allDay === true ? ['allDay'] : []),
+          ...(cancels
+            ? (['staffId', 'serviceId'] as const).filter((k) => input[k] !== undefined)
+            : []),
+        ];
+        if (dropped.length > 0) {
+          throw new UnibookingError({
+            provider: 'wix',
+            code: 'INVALID_INPUT',
+            message: `Wix updateBooking cannot write ${dropped.join(', ')}: ${
+              cancels
+                ? 'a cancel sends only the revision'
+                : 'a reschedule sends only the new slot (range, staffId, serviceId)'
+            }, so ${dropped.length > 1 ? 'they' : 'it'} would be dropped; omit ${dropped.length > 1 ? 'them' : 'it'}`,
+          });
+        }
+      }
       const c = await http.resolve();
       // Wix reschedules by posting a new slot; other field edits aren't a
       // reschedule. Cancellation routes to the cancel endpoint.
@@ -532,6 +651,10 @@ export const wix = defineAdapter<WixCredentials>({
           timezone,
           ...rest
         } = input.providerOptions ?? {};
+        // Before any request, like createBooking.
+        const zone = (timezone as string | undefined) ?? input.range.timezone;
+        const slotStart = slotTime(input.range.start, zone);
+        const slotEnd = slotTime(input.range.end, zone);
         const revision = requireRevision(optRevision ?? (await currentRevision(http, c, id)), id);
         const res = await http.request(c, {
           method: 'POST',
@@ -539,15 +662,13 @@ export const wix = defineAdapter<WixCredentials>({
           body: {
             revision,
             slot: {
-              startDate: input.range.start,
-              endDate: input.range.end,
+              startDate: slotStart,
+              endDate: slotEnd,
               ...(input.staffId ? { resource: { id: input.staffId } } : {}),
               ...(input.serviceId ? { serviceId: input.serviceId } : {}),
               ...(scheduleId !== undefined ? { scheduleId } : {}),
               ...(sessionId !== undefined ? { sessionId } : {}),
-              ...((timezone ?? input.range.timezone)
-                ? { timezone: timezone ?? input.range.timezone }
-                : {}),
+              ...(zone ? { timezone: zone } : {}),
             },
             ...rest,
           },
@@ -610,7 +731,8 @@ export const wix = defineAdapter<WixCredentials>({
         http,
         c,
         {
-          startDate: { $gte: query.range.start, $lte: query.range.end },
+          // "When using filters for dates, you must use UTC time."
+          startDate: { $gte: toUtc(query.range.start), $lte: toUtc(query.range.end) },
           ...(status !== undefined ? { status } : {}),
           ...(query.customerId ? { 'contactDetails.contactId': query.customerId } : {}),
           ...(query.staffId ? { 'bookedEntity.item.slot.resource.id': query.staffId } : {}),
@@ -621,7 +743,9 @@ export const wix = defineAdapter<WixCredentials>({
           ...(query.pageToken ? { cursor: query.pageToken } : {}),
         },
       );
-      const bookings = raw.map(toBooking);
+      // `$lte` is inclusive but the canonical range is half-open: a booking
+      // starting exactly at `range.end` belongs to the next window, not to both.
+      const bookings = bookingsWithinRange(raw.map(toBooking), query.range);
       return { bookings, ...(next !== undefined ? { nextPageToken: next } : {}) };
     },
 

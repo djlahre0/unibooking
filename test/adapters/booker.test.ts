@@ -339,7 +339,8 @@ describe('booker classes', () => {
     const k = classes[0]!;
     assertCanonicalClassSession(k, 'booker');
     expect(k).toMatchObject({
-      id: '501',
+      // ClassInstanceID@start: the start tells getClass where to look.
+      id: '501@2026-06-11T23:00:00Z',
       title: 'Vinyasa Flow',
       serviceId: '55',
       staffId: '7',

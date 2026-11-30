@@ -9,7 +9,14 @@ import {
 } from '../adapter-kit';
 import { UnibookingError } from '../errors';
 import { assertValidRange } from '../time';
-import { graphDateTime, graphToInstant, nextLinkFrom, parseGraphError, PREFER_UTC } from '../graph';
+import {
+  followGraphLink,
+  graphDateTime,
+  graphToInstant,
+  nextLinkFrom,
+  parseGraphError,
+  PREFER_UTC,
+} from '../graph';
 
 /**
  * Microsoft Bookings (via Microsoft Graph). Has real staff and services.
@@ -28,6 +35,9 @@ export type MicrosoftBookingsCredentials = {
 
 const BASE = 'https://graph.microsoft.com/v1.0/';
 
+/** Pages of 200 that `customers.findOrCreate` reads looking for a match. */
+const CUSTOMER_SCAN_PAGES = 50;
+
 function base(c: MicrosoftBookingsCredentials): string {
   return `solutions/bookingBusinesses/${encodeURIComponent(c.businessId)}`;
 }
@@ -36,16 +46,20 @@ function base(c: MicrosoftBookingsCredentials): string {
  *  is refused: forwarding a hand-built `$skiptoken` returned page 1 forever,
  *  because Graph ignores unrecognized query params silently and its paging docs
  *  say a token must never be extracted and reused. (The link's host is checked
- *  by the HTTP layer, which refuses to send the token anywhere but Graph.) */
-function followLink(pageToken: string): string {
-  if (/^https?:\/\//i.test(pageToken)) return pageToken;
-  throw new UnibookingError({
-    provider: 'microsoft_bookings',
-    code: 'INVALID_INPUT',
-    message:
-      'pageToken must be the full @odata.nextLink URL from a previous page; ' +
-      'Graph paging tokens cannot be reconstructed',
-  });
+ *  by the HTTP layer, which refuses to send the token anywhere but Graph.) The
+ *  link must also page `collection` of this business, the very collection the
+ *  call reads, so a forwarded token cannot read another business or resource. */
+function followLink(
+  c: MicrosoftBookingsCredentials,
+  pageToken: string,
+  collection: string,
+): string {
+  return followGraphLink('microsoft_bookings', pageToken, [
+    'solutions',
+    'bookingBusinesses',
+    c.businessId,
+    collection,
+  ]);
 }
 
 function toBooking(raw: unknown): Booking {
@@ -63,9 +77,12 @@ function toBooking(raw: unknown): Booking {
     });
   }
   const cust = Array.isArray(a.customers) ? a.customers[0] : undefined;
+  const customerId =
+    typeof cust?.customerId === 'string' && cust.customerId ? cust.customerId : undefined;
   const customer =
-    cust && (cust.emailAddress || cust.name)
+    cust && (customerId || cust.emailAddress || cust.name)
       ? {
+          ...(customerId ? { id: customerId } : {}),
           ...(cust.emailAddress ? { email: cust.emailAddress } : {}),
           ...(cust.name ? { name: cust.name } : {}),
         }
@@ -87,12 +104,17 @@ function toBooking(raw: unknown): Booking {
   };
 }
 
-function customerInfo(input: { customer?: { name?: string; email?: string; phone?: string } }) {
+function customerInfo(input: {
+  customer?: { id?: string; name?: string; email?: string; phone?: string };
+}) {
   const cu = input.customer;
   if (!cu) return [];
   return [
     {
       '@odata.type': '#microsoft.graph.bookingCustomerInformation',
+      // Graph: "If no ID is specified when an appointment is created, then a
+      // new bookingCustomer object is created", a duplicate of a known one.
+      ...(cu.id ? { customerId: cu.id } : {}),
       ...(cu.name ? { name: cu.name } : {}),
       ...(cu.email ? { emailAddress: cu.email } : {}),
       ...(cu.phone ? { phone: cu.phone } : {}),
@@ -269,7 +291,7 @@ export const microsoftBookings = defineAdapter<MicrosoftBookingsCredentials>({
       query: { limit?: number; pageToken?: string } | undefined,
     ) =>
       query?.pageToken
-        ? http.request(c, { path: followLink(query.pageToken) })
+        ? http.request(c, { path: followLink(c, query.pageToken, collection) })
         : http.request(c, {
             path: `${base(c)}/${collection}`,
             query: { ...(query?.limit !== undefined ? { $top: query.limit } : {}) },
@@ -387,7 +409,10 @@ export const microsoftBookings = defineAdapter<MicrosoftBookingsCredentials>({
         const c = await http.resolve();
         // A pageToken is the full @odata.nextLink; follow it verbatim so any Graph
         // paging param ($skiptoken or $skip) is preserved.
-        const follow = query.pageToken !== undefined ? followLink(query.pageToken) : undefined;
+        const follow =
+          query.pageToken !== undefined
+            ? followLink(c, query.pageToken, 'calendarView')
+            : undefined;
         const res = follow
           ? await http.request(c, { path: follow, headers: PREFER_UTC })
           : await http.request(c, {
@@ -399,9 +424,24 @@ export const microsoftBookings = defineAdapter<MicrosoftBookingsCredentials>({
                 $top: query.limit ?? 50,
               },
             });
-        const bookings = asArray(res?.value, 'microsoft_bookings', 'calendarView.value').map(
+        let bookings = asArray(res?.value, 'microsoft_bookings', 'calendarView.value').map(
           toBooking,
         );
+        // calendarView takes no staff or customer filter, so both apply to each
+        // page as read. An appointment can have several staff members and
+        // customers; it matches when any one is the one asked for. A page can
+        // filter down to nothing and still have a successor.
+        const list = (v: unknown): any[] => (Array.isArray(v) ? v : []);
+        if (query.staffId !== undefined) {
+          const want = query.staffId;
+          bookings = bookings.filter((b) => list((b.raw as any).staffMemberIds).includes(want));
+        }
+        if (query.customerId !== undefined) {
+          const want = query.customerId;
+          bookings = bookings.filter((b) =>
+            list((b.raw as any).customers).some((cu) => cu?.customerId === want),
+          );
+        }
         const next = nextLinkFrom(res);
         return { bookings, ...(next !== undefined ? { nextPageToken: next } : {}) };
       },
@@ -409,9 +449,17 @@ export const microsoftBookings = defineAdapter<MicrosoftBookingsCredentials>({
       async searchAvailability(query): Promise<AvailabilitySlot[]> {
         assertValidRange(query.range, 'microsoft_bookings');
         const c = await http.resolve();
+        // A service names the staff who perform it (`staffMemberIds`), so only
+        // they can offer it. An empty list leaves it unrestricted, as before.
+        const serviceStaff = query.serviceId ? await currentStaffIds(query.serviceId) : [];
         let staffIds: string[];
         if (query.staffId) {
-          staffIds = [query.staffId];
+          staffIds =
+            serviceStaff.length === 0 || serviceStaff.includes(query.staffId)
+              ? [query.staffId]
+              : [];
+        } else if (serviceStaff.length > 0) {
+          staffIds = serviceStaff;
         } else {
           // Enumerate all staff, following @odata.nextLink so businesses with more
           // than one page of staff members aren't silently truncated.
@@ -427,7 +475,7 @@ export const microsoftBookings = defineAdapter<MicrosoftBookingsCredentials>({
             }
             const next = nextLinkFrom(page);
             if (next === undefined) break;
-            page = await http.request(c, { path: next });
+            page = await http.request(c, { path: followLink(c, next, 'staffMembers') });
           }
         }
         if (staffIds.length === 0) return [];
@@ -692,28 +740,51 @@ export const microsoftBookings = defineAdapter<MicrosoftBookingsCredentials>({
         findOrCreate: async (customer) => {
           if (customer.id) return customer.id;
           const c = await http.resolve();
-          const email = customer.email;
-          if (email) {
-            // Match an existing bookingCustomer by email, following @odata.nextLink
-            // so a business with many customers still resolves. Bounded like the
-            // other paged reads here, so a misbehaving nextLink can't loop forever.
-            const wanted = email.toLowerCase();
+          // Graph has no email or phone query on bookingCustomer (the list
+          // takes only $count and $expand), so a match is found by reading the
+          // directory: by email when there is one, else by any of a customer's
+          // phone numbers. A name alone is no identity (two people share one),
+          // so a name-only customer is created, as before.
+          const email = customer.email?.toLowerCase();
+          const phone = customer.phone?.trim();
+          const matches = email
+            ? (cust: any) =>
+                typeof cust?.emailAddress === 'string' && cust.emailAddress.toLowerCase() === email
+            : phone
+              ? (cust: any) =>
+                  Array.isArray(cust?.phones) &&
+                  cust.phones.some(
+                    (p: any) => typeof p?.number === 'string' && p.number.trim() === phone,
+                  )
+              : undefined;
+          if (matches) {
+            // Follow @odata.nextLink so a business with many customers still
+            // resolves, bounded so a misbehaving nextLink can't loop forever.
             let page = await http.request(c, {
               path: `${base(c)}/customers`,
               query: { $top: 200 },
             });
-            for (let i = 0; i < 50; i++) {
+            for (let i = 1; ; i++) {
               for (const cust of asArray(page?.value, 'microsoft_bookings', 'customers.value')) {
-                if (
-                  typeof cust?.emailAddress === 'string' &&
-                  cust.emailAddress.toLowerCase() === wanted
-                ) {
-                  return reqString(cust.id, 'microsoft_bookings', 'customer.id');
-                }
+                if (matches(cust)) return reqString(cust.id, 'microsoft_bookings', 'customer.id');
               }
               const next = nextLinkFrom(page);
               if (next === undefined) break;
-              page = await http.request(c, { path: next });
+              // Customers are left unread, so "no match" is not known: creating
+              // now could duplicate one of them, which is what findOrCreate
+              // exists to prevent. Not retryable: the next scan stops here too.
+              if (i === CUSTOMER_SCAN_PAGES) {
+                throw new UnibookingError({
+                  provider: 'microsoft_bookings',
+                  code: 'UNSUPPORTED',
+                  message:
+                    `Microsoft Bookings has no customer search, and no customer matched in the ` +
+                    `first ${CUSTOMER_SCAN_PAGES} pages of this business's customers, which has ` +
+                    `more; creating one could duplicate a customer not yet read. Pass ` +
+                    `customer.id (e.g. found with customers.list) or call customers.create.`,
+                });
+              }
+              page = await http.request(c, { path: followLink(c, next, 'customers') });
             }
           }
           const created = await http.request(c, {
@@ -721,8 +792,10 @@ export const microsoftBookings = defineAdapter<MicrosoftBookingsCredentials>({
             path: `${base(c)}/customers`,
             body: {
               '@odata.type': '#microsoft.graph.bookingCustomer',
-              displayName: customer.name ?? customer.email ?? 'Guest',
-              ...(customer.email ? { emailAddress: customer.email } : {}),
+              ...customerBody({
+                ...customer,
+                name: customer.name || customer.email || customer.phone || 'Guest',
+              }),
             },
           });
           return reqString(created?.id, 'microsoft_bookings', 'customer.id');

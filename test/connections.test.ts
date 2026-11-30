@@ -188,11 +188,17 @@ describe('connectionFor: refresh writes through the store', () => {
     // Continuing here is how a refresh token is lost permanently: the provider
     // has rotated it, and the only copy never reached the database.
     const store = new FakeStore();
-    await seedExpired(store);
+    // Its own grant: the unsaved refresh stays in the process-wide hand-off.
+    await seedExpired(store, 't-never-saved');
     mockRefresh('fresh-token');
     store.failWrites = true;
 
-    const client = await connectionFor({ tenantId: 't1', provider: 'google', store, app: APP });
+    const client = await connectionFor({
+      tenantId: 't-never-saved',
+      provider: 'google',
+      store,
+      app: APP,
+    });
     await expect(client.listCalendars!()).rejects.toThrow(/database unavailable/);
   });
 

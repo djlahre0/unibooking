@@ -1,12 +1,15 @@
 import type { BookingClient, CreateBookingInput } from './types';
-import { isRetryable, isUnibookingError, type UnibookingError } from './errors';
+import { isRetryable, isUnibookingError, type ErrorCode, type UnibookingError } from './errors';
 
 export interface RetryOptions {
   /** Max retry attempts after the first try. Default 3. */
   retries?: number;
   /** Base backoff before exponential growth, in ms. Default 200. */
   baseDelayMs?: number;
-  /** Backoff ceiling, in ms. Default 10000. */
+  /** Backoff ceiling, in ms. Default 10000. A server `Retry-After` longer than
+   *  this ends the retries: the RATE_LIMIT error is thrown with its
+   *  `retryAfterMs`, so the caller can wait it out rather than re-sending
+   *  inside the server's window. */
   maxDelayMs?: number;
   /** Exponential factor. Default 2. */
   factor?: number;
@@ -17,19 +20,44 @@ export interface RetryOptions {
   /** Override which errors retry. Default: RATE_LIMIT/UPSTREAM/NETWORK/TIMEOUT. */
   shouldRetry?: (err: UnibookingError, attempt: number) => boolean;
   /**
-   * Retry `createBooking` even without an `idempotencyKey`. Off by default,
-   * because retrying a create that may have already succeeded can double-book.
+   * Retry `createBooking` and `enrollInClass` even when the provider cannot
+   * dedupe the replay: no `idempotencyKey`, or an adapter that ignores it
+   * (`capabilities.idempotency` is false). Off by default, because retrying a
+   * create that may have already succeeded can double-book.
    */
   unsafeRetryCreates?: boolean;
 }
 
 const defaultSleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
+/** Failures after which the request may still have been carried out: the
+ *  response was lost or garbled, not refused. A 429 is not one: a throttled
+ *  request was never applied. */
+const OUTCOME_UNKNOWN = new Set<ErrorCode>(['TIMEOUT', 'NETWORK', 'UPSTREAM']);
+
+/** Whether the attempt that failed with `err` may have been carried out. A
+ *  4xx never was, whatever code it maps to: the server answered that it did
+ *  not act. That includes 408, which maps to TIMEOUT but means the server
+ *  gave up waiting for the request. No status (a client-side timeout or a
+ *  network failure), a 5xx, or a 2xx whose body could not be read, may have. */
+function mayHaveLanded(err: UnibookingError): boolean {
+  if (!OUTCOME_UNKNOWN.has(err.code)) return false;
+  const status = err.httpStatus;
+  return status === undefined || status < 400 || status >= 500;
+}
+
 /**
  * Wrap a client so transient failures retry with exponential backoff. Honors
- * `retryAfterMs` from RATE_LIMIT errors. `createBooking` is retried only when it
- * carries an `idempotencyKey` (or `unsafeRetryCreates` is set), so a retry can't
- * silently create a duplicate booking.
+ * `retryAfterMs` from RATE_LIMIT errors, up to `maxDelayMs`; a longer one is
+ * thrown to the caller instead. `cancelBooking` treats a NOT_FOUND that follows
+ * a timeout, network failure or 5xx as success: the earlier attempt most
+ * likely cancelled it. An HTTP 408 does not count (nor any other 4xx): the
+ * server says it never acted, so a NOT_FOUND after it is reported as one.
+ * `createBooking` is retried only when it
+ * carries an `idempotencyKey` AND the adapter honours it
+ * (`capabilities.idempotency`), or `unsafeRetryCreates` is set, so a retry can't
+ * silently create a duplicate booking. Most adapters drop the key, and for them
+ * a create that timed out after succeeding would otherwise be replayed.
  */
 export function withRetry(client: BookingClient, options: RetryOptions = {}): BookingClient {
   const retries = options.retries ?? 3;
@@ -40,12 +68,18 @@ export function withRetry(client: BookingClient, options: RetryOptions = {}): Bo
   const sleep = options.sleep ?? defaultSleep;
   const shouldRetry = options.shouldRetry ?? ((err) => isRetryable(err.code));
 
-  async function run<T>(fn: () => Promise<T>, retryThis: boolean): Promise<T> {
+  /** `goneIsDone`: a NOT_FOUND after an attempt whose outcome is unknown means
+   *  that attempt did the job (a cancel), so it is the success it reports. */
+  async function run<T>(fn: () => Promise<T>, retryThis: boolean, goneIsDone = false): Promise<T> {
     let attempt = 0;
+    let landed = false;
     for (;;) {
       try {
         return await fn();
       } catch (err) {
+        if (goneIsDone && landed && isUnibookingError(err) && err.code === 'NOT_FOUND') {
+          return undefined as T;
+        }
         if (
           !retryThis ||
           !isUnibookingError(err) ||
@@ -54,12 +88,15 @@ export function withRetry(client: BookingClient, options: RetryOptions = {}): Bo
         ) {
           throw err;
         }
+        // Retrying before the server's Retry-After only lands inside its
+        // throttling window and extends it. Waiting longer than maxDelayMs is
+        // the caller's decision (it may be hours if the header is hostile or
+        // mis-set), so hand the error, retryAfterMs and all, back to them.
+        if (err.retryAfterMs !== undefined && err.retryAfterMs > maxDelayMs) throw err;
         const backoff = Math.min(maxDelayMs, baseDelayMs * factor ** attempt);
         const jittered = jitter ? backoff * (0.5 + Math.random() * 0.5) : backoff;
-        // A server-supplied Retry-After is honored, but still capped by
-        // maxDelayMs so a hostile/mis-set header can't stall the caller for hours.
-        const delay =
-          err.retryAfterMs !== undefined ? Math.min(maxDelayMs, err.retryAfterMs) : jittered;
+        const delay = err.retryAfterMs ?? jittered;
+        if (mayHaveLanded(err)) landed = true;
         await sleep(delay);
         attempt++;
       }
@@ -72,11 +109,14 @@ export function withRetry(client: BookingClient, options: RetryOptions = {}): Bo
     createBooking: (input: CreateBookingInput) =>
       run(
         () => client.createBooking(input),
-        options.unsafeRetryCreates === true || input.idempotencyKey !== undefined,
+        options.unsafeRetryCreates === true ||
+          (input.idempotencyKey !== undefined && client.capabilities.idempotency === true),
       ),
     getBooking: (id) => run(() => client.getBooking(id), true),
     updateBooking: (id, input) => run(() => client.updateBooking(id, input), true),
-    cancelBooking: (id, opts) => run(() => client.cancelBooking(id, opts), true),
+    // A retry after a cancel that succeeded but lost its response finds the
+    // booking gone; reporting that NOT_FOUND would call a done cancel failed.
+    cancelBooking: (id, opts) => run(() => client.cancelBooking(id, opts), true, true),
     listBookings: (query) => run(() => client.listBookings(query), true),
     searchAvailability: (query) => run(() => client.searchAvailability(query), true),
     // Read-only and safe to retry. Note this retries the transient faults the
@@ -103,14 +143,12 @@ export function withRetry(client: BookingClient, options: RetryOptions = {}): Bo
       ? { listClasses: (query) => run(() => client.listClasses!(query), true) }
       : {}),
     ...(client.getClass ? { getClass: (id) => run(() => client.getClass!(id), true) } : {}),
-    // An enrollment is a booking create: same rule as createBooking.
+    // An enrollment is a booking create, and no adapter forwards an idempotency
+    // key for one, so an `idempotencyKey` does not make a replay safe here.
     ...(client.enrollInClass
       ? {
           enrollInClass: (input) =>
-            run(
-              () => client.enrollInClass!(input),
-              options.unsafeRetryCreates === true || input.idempotencyKey !== undefined,
-            ),
+            run(() => client.enrollInClass!(input), options.unsafeRetryCreates === true),
         }
       : {}),
     // A sync page is a read: re-asking with the same token returns the same

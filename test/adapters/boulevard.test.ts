@@ -193,18 +193,21 @@ describe('boulevard GraphQL shapes', () => {
       customer: { id: 'c1' },
     });
 
+    // 'unknown' is the Location.tz lookup (CREDS name no zone), which this
+    // router does not answer, so the caller's own offset is kept.
     expect(seen.map((s) => s.op)).toEqual([
+      'unknown',
       'bookingCreate',
       'bookingAddService',
       'bookingComplete',
     ]);
     // NaiveDateTime: local wall clock, no offset. Sending the UTC instant here
     // would shift the booking by the location's offset.
-    expect(seen[0]!.vars.input.startTime).toBe('2026-07-20T09:00:00');
-    expect(seen[0]!.vars.input.locationId).toBe('urn:blvd:Location:L1');
+    expect(seen[1]!.vars.input.startTime).toBe('2026-07-20T09:00:00');
+    expect(seen[1]!.vars.input.locationId).toBe('urn:blvd:Location:L1');
     // bookingAddService needs the BookingClient id, not the Client id.
-    expect(seen[1]!.vars.input.bookingClientId).toBe('bc1');
-    expect(seen[2]!.vars.input.bookWithStaffId).toBe('st1');
+    expect(seen[2]!.vars.input.bookingClientId).toBe('bc1');
+    expect(seen[3]!.vars.input.bookWithStaffId).toBe('st1');
     expect(b.id).toBe('urn:blvd:Appointment:1');
   });
 
@@ -245,14 +248,16 @@ describe('boulevard GraphQL shapes', () => {
       range: { start: '2026-07-20T10:00:00-07:00', end: '2026-07-20T10:30:00-07:00' },
     });
 
+    // 'unknown' is the Location.tz lookup (CREDS name no zone).
     expect(seen.map((s) => s.op)).toEqual([
+      'unknown',
       'appointmentRescheduleAvailableTimes',
       'appointmentReschedule',
     ]);
     // 10:00-07:00 === 17:00Z: must pick the matching opaque slot id.
-    expect(seen[1]!.vars.input.bookableTimeId).toBe('bt-match');
+    expect(seen[2]!.vars.input.bookableTimeId).toBe('bt-match');
     // sendNotification is non-null in the schema, so it is always present.
-    expect(seen[1]!.vars.input.sendNotification).toBe(false);
+    expect(seen[2]!.vars.input.sendNotification).toBe(false);
   });
 
   it('fails cleanly when no bookable slot matches the requested time', async () => {
@@ -415,7 +420,8 @@ describe('boulevard GraphQL shapes', () => {
     expect(err?.providerCode).toBe('SERVICE_UNAVAILABLE');
     expect(err?.message).toContain('Service is not bookable then');
     // The chain must not proceed to addService/complete on a failed booking.
-    expect(seen).toEqual(['bookingCreate']);
+    // ('unknown' is the read-only Location.tz lookup: CREDS name no zone.)
+    expect(seen).toEqual(['unknown', 'bookingCreate']);
   });
 
   it('sends cancelled both ways and post-filters the rest of the statuses', async () => {
@@ -491,12 +497,14 @@ describe('boulevard GraphQL shapes', () => {
       title: 'VIP',
     });
 
+    // 'unknown' is the Location.tz lookup (CREDS name no zone).
     expect(seen.map((s) => s.op)).toEqual([
+      'unknown',
       'appointmentRescheduleAvailableTimes',
       'appointmentReschedule',
       'updateAppointment',
     ]);
-    expect(seen[2]!.vars.input.notes).toBe('VIP');
+    expect(seen[3]!.vars.input.notes).toBe('VIP');
   });
 
   it('rejects an unsupported field before issuing the reschedule', async () => {

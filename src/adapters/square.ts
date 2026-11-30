@@ -28,6 +28,8 @@ export type SquareCredentials = {
 
 const BASE = 'https://connect.squareup.com/v2/';
 const SQUARE_VERSION = '2026-07-15';
+/** Upper bound on SearchCatalogObjects pages `listCategories` walks. */
+const CATEGORY_MAX_PAGES = 100;
 
 function enc(id: string): string {
   return encodeURIComponent(id);
@@ -280,12 +282,24 @@ function customerDedupe(
  * random key: "John Smith" is not an identity, and collapsing two distinct
  * walk-ins of that name into one record would attach a booking to the wrong
  * person: a worse failure than the duplicate this avoids.
+ *
+ * The one exception is a create that arrived with the caller's own
+ * `idempotencyKey`. That key names THIS request, not a person, so deriving the
+ * customer key from it keeps two walk-ins apart (they are two requests) while
+ * giving a retry of the same request the same customer. Without it the retry
+ * made a second customer and replayed the booking key with a different
+ * `customer_id`, which Square refuses as a reused key: an error for a booking
+ * that already exists.
  */
-async function customerCreateKey(dedupeKey: string | undefined): Promise<string> {
-  if (dedupeKey === undefined) return globalThis.crypto.randomUUID();
+async function customerCreateKey(
+  dedupeKey: string | undefined,
+  requestKey?: string,
+): Promise<string> {
+  const source = dedupeKey ?? (requestKey !== undefined ? `request:${requestKey}` : undefined);
+  if (source === undefined) return globalThis.crypto.randomUUID();
   // Hashed to bound the length (Square rejects keys over 126 chars) and to keep
   // a raw email out of the request's idempotency field.
-  return `ub-cust-${(await sha256Hex(dedupeKey)).slice(0, 32)}`;
+  return `ub-cust-${(await sha256Hex(source)).slice(0, 32)}`;
 }
 
 /** Resolve a canonical customer to a Square customer id, creating one if needed. */
@@ -293,6 +307,8 @@ async function findOrCreateCustomer(
   http: HttpContext<SquareCredentials>,
   c: SquareCredentials,
   customer: Customer,
+  /** The booking's own `idempotencyKey`, when the caller supplied one. */
+  requestKey?: string,
 ): Promise<string> {
   if (customer.id) return customer.id;
   const dedupe = customerDedupe(customer);
@@ -309,7 +325,7 @@ async function findOrCreateCustomer(
     method: 'POST',
     path: 'customers',
     body: {
-      idempotency_key: await customerCreateKey(dedupe?.key),
+      idempotency_key: await customerCreateKey(dedupe?.key, requestKey),
       ...(customer.name ? splitName(customer.name) : {}),
       ...(customer.email ? { email_address: customer.email } : {}),
       ...(customer.phone ? { phone_number: customer.phone } : {}),
@@ -457,11 +473,34 @@ function hhmm(v: unknown): string | undefined {
   return `${m[1]}:${m[2]}`;
 }
 
+/**
+ * Every category an ITEM belongs to, the primary one first.
+ *
+ * `category_id` is deprecated (since Square-Version 2023-12-13) in favour of
+ * `categories: CatalogObjectCategory[]` ({ id, ordinal }) plus a single
+ * `reporting_category`, "the item's category for reporting or displaying
+ * purposes". Reading only `category_id` emptied `Service.categoryId` (and the
+ * `categoryId` filter) for every item that carries just the new fields.
+ * `reporting_category` is the one Square itself designates, so it leads; then
+ * the list in order; the legacy field last, for items that still have only it.
+ */
+function itemCategoryIds(data: Record<string, any>): string[] {
+  const ids: string[] = [];
+  const add = (v: unknown) => {
+    if (typeof v === 'string' && v && !ids.includes(v)) ids.push(v);
+  };
+  add(data.reporting_category?.id);
+  if (Array.isArray(data.categories)) for (const c of data.categories) add(c?.id);
+  add(data.category_id);
+  return ids;
+}
+
 function itemToServices(raw: unknown): Service[] {
   const obj = asRecord(raw, 'square', 'catalog.item');
   const data = asRecord(obj.item_data ?? {}, 'square', 'catalog.item_data');
   const itemName = typeof data.name === 'string' ? data.name : '';
   const deleted = obj.is_deleted === true;
+  const categoryId = itemCategoryIds(data)[0];
   return asArray(data.variations, 'square', 'catalog.item_data.variations').flatMap(
     (v: any): Service[] => {
       const variation = asRecord(v, 'square', 'catalog.variation');
@@ -489,7 +528,7 @@ function itemToServices(raw: unknown): Service[] {
             : {}),
           ...(duration !== undefined ? { durationMinutes: duration } : {}),
           ...(Number.isFinite(amount) && currency ? { price: { amount, currency } } : {}),
-          ...(typeof data.category_id === 'string' ? { categoryId: data.category_id } : {}),
+          ...(categoryId !== undefined ? { categoryId } : {}),
           // `available_for_booking` has to count here: it is the exact field
           // `setServiceActive` writes, so leaving it out made that method
           // contradict itself -- `setServiceActive(id, false)` came back
@@ -573,17 +612,22 @@ export const square = defineAdapter<SquareCredentials>({
         const locations = asArray(res?.locations, 'square', 'locations');
         // Report the location the credentials are actually bound to. A token
         // valid for the merchant but not for this location is a real failure
-        // mode, and naming some other location would hide it.
-        const mine = locations.find((l: any) => l?.id === c.locationId) ?? locations[0];
+        // mode, and naming some other location would hide it: so there is no
+        // fallback to "the first one". Every booking call is scoped to
+        // `locationId`, and all of them would fail.
+        const mine = locations.find((l: any) => l?.id === c.locationId);
+        if (!mine) {
+          throw new UnibookingError({
+            provider: 'square',
+            code: 'NOT_FOUND',
+            message: `location ${c.locationId} is not one of the locations this token can access`,
+          });
+        }
         return {
-          ...(mine
-            ? {
-                account: {
-                  ...(mine.id ? { id: String(mine.id) } : {}),
-                  ...(mine.name ? { name: String(mine.name) } : {}),
-                },
-              }
-            : {}),
+          account: {
+            id: String(mine.id),
+            ...(mine.name ? { name: String(mine.name) } : {}),
+          },
           raw: res,
         };
       });
@@ -601,7 +645,7 @@ export const square = defineAdapter<SquareCredentials>({
         input.customer &&
         (input.customer.name || input.customer.email || input.customer.phone)
       ) {
-        customerId = await findOrCreateCustomer(http, c, input.customer);
+        customerId = await findOrCreateCustomer(http, c, input.customer, input.idempotencyKey);
       }
       // Square appointment bookings require a `service_variation_version` on the
       // segment (pins the catalog version). It has no canonical field, so pull it
@@ -841,27 +885,49 @@ export const square = defineAdapter<SquareCredentials>({
 
     async listCategories() {
       const c = await http.resolve();
-      const res = await http.request(c, {
-        method: 'POST',
-        // SearchCatalogObjects is POST /v2/catalog/search. (There is no
-        // `search-catalog-objects` path; that 404s on every account.)
-        path: 'catalog/search',
-        body: { object_types: ['CATEGORY'], include_deleted_objects: false },
+      // `listCategories()` takes no page token, so a cursor handed back could
+      // never be sent again: a catalog with more than one page of categories
+      // was silently truncated. Walk the cursor here instead, and fail rather
+      // than return a partial list if it never ends.
+      const categories: ServiceCategory[] = [];
+      const seen = new Set<string>();
+      let cursor: string | undefined;
+      for (let page = 0; page < CATEGORY_MAX_PAGES; page++) {
+        const res = await http.request(c, {
+          method: 'POST',
+          // SearchCatalogObjects is POST /v2/catalog/search. (There is no
+          // `search-catalog-objects` path; that 404s on every account.)
+          path: 'catalog/search',
+          body: {
+            object_types: ['CATEGORY'],
+            include_deleted_objects: false,
+            ...(cursor ? { cursor } : {}),
+          },
+        });
+        categories.push(
+          ...asArray(res?.objects ?? [], 'square', 'catalog.objects').flatMap(
+            (raw): ServiceCategory[] => {
+              const o = asRecord(raw, 'square', 'catalog.category');
+              const data = asRecord(o.category_data ?? {}, 'square', 'catalog.category_data');
+              const id = typeof o.id === 'string' ? o.id : '';
+              const name = typeof data.name === 'string' ? data.name : '';
+              if (!id) return [];
+              return [{ id, name: name || id, provider: 'square' as const, raw: o }];
+            },
+          ),
+        );
+        // "If unset, this is the final response."
+        const next = typeof res?.cursor === 'string' && res.cursor ? res.cursor : undefined;
+        if (next === undefined) return { categories };
+        if (seen.has(next)) break;
+        seen.add(next);
+        cursor = next;
+      }
+      throw new UnibookingError({
+        provider: 'square',
+        code: 'UPSTREAM',
+        message: `catalog/search did not finish paging categories within ${CATEGORY_MAX_PAGES} pages (or repeated a cursor)`,
       });
-      const categories = asArray(res?.objects ?? [], 'square', 'catalog.objects').flatMap(
-        (raw): ServiceCategory[] => {
-          const o = asRecord(raw, 'square', 'catalog.category');
-          const data = asRecord(o.category_data ?? {}, 'square', 'catalog.category_data');
-          const id = typeof o.id === 'string' ? o.id : '';
-          const name = typeof data.name === 'string' ? data.name : '';
-          if (!id) return [];
-          return [{ id, name: name || id, provider: 'square' as const, raw: o }];
-        },
-      );
-      return {
-        categories,
-        ...(typeof res?.cursor === 'string' && res.cursor ? { nextPageToken: res.cursor } : {}),
-      };
     },
 
     async getBusinessHours() {
@@ -919,7 +985,12 @@ export const square = defineAdapter<SquareCredentials>({
       }
       if (query?.categoryId) {
         const want = query.categoryId;
-        services = services.filter((sv) => sv.categoryId === want);
+        // Membership, not just the primary: an item can sit in several
+        // categories, and it is "in" each of them.
+        services = services.filter((sv) => {
+          const data = (sv.raw as { item: Record<string, any> }).item.item_data ?? {};
+          return itemCategoryIds(data).includes(want);
+        });
       }
       return {
         services,
@@ -1094,12 +1165,19 @@ export const square = defineAdapter<SquareCredentials>({
 
     async updateStaff(id, input) {
       const c = await http.resolve();
+      // UpdateTeamMember is a sparse update: an omitted field is left as it
+      // was, and "to clear an optional field, specify null". So a rename to a
+      // single word sends `family_name: null`, or "Ana Silva" -> "Ana" kept
+      // "Silva" (the customer path does the same).
+      const split = input.name ? splitName(input.name) : undefined;
       const res = await http.request(c, {
         method: 'PUT',
         path: `team-members/${enc(id)}`,
         body: {
           team_member: {
-            ...(input.name ? splitName(input.name) : {}),
+            ...(split
+              ? { given_name: split.given_name, family_name: split.family_name ?? null }
+              : {}),
             ...(input.email ? { email_address: input.email } : {}),
             ...(input.phone ? { phone_number: input.phone } : {}),
             ...input.providerOptions,
@@ -1171,14 +1249,18 @@ export const square = defineAdapter<SquareCredentials>({
       },
 
       // Email/phone filters use SearchCustomers (server-side, exact match);
-      // otherwise ListCustomers. Both page by `cursor`, at most 100.
+      // otherwise ListCustomers. Both page by `cursor`, at most 100. Given both,
+      // both are sent: SearchCustomers combines multiple filters as AND, so
+      // dropping the phone returned a customer whose phone did not match.
       list: async (query) => {
         const c = await http.resolve();
         const limit = Math.min(query?.limit ?? 100, 100);
-        const filter = query?.email
-          ? { email_address: { exact: query.email } }
-          : query?.phone
-            ? { phone_number: { exact: query.phone } }
+        const filter =
+          query?.email || query?.phone
+            ? {
+                ...(query.email ? { email_address: { exact: query.email } } : {}),
+                ...(query.phone ? { phone_number: { exact: query.phone } } : {}),
+              }
             : undefined;
         const res = filter
           ? await http.request(c, {

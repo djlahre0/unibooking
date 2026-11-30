@@ -1,6 +1,6 @@
 import type { Calendar, ProviderId } from './types';
 import type { HttpContext } from './http';
-import { UnibookingError } from './errors';
+import { UnibookingError, isUnibookingError } from './errors';
 import { hexColor } from './adapter-kit';
 import { unescapeXml } from './ical';
 
@@ -9,7 +9,8 @@ import { unescapeXml } from './ical';
  * calendar collections, so a caller needs an account and a password, never a
  * collection URL nobody outside the server knows. Three PROPFINDs:
  *
- *   1. root, Depth 0      → `current-user-principal`
+ *   1. root, Depth 0      → `current-user-principal` (falling back to
+ *                            `/.well-known/caldav`, RFC 6764 §5)
  *   2. principal, Depth 0 → `calendar-home-set`
  *   3. home, Depth 1      → one response per collection
  *
@@ -162,12 +163,15 @@ export function parseSyncCollection(xml: string, collectionUrl: string): SyncCol
   return { entries, ...(token ? { syncToken: unescapeXml(token) } : {}), truncated };
 }
 
+/** `onUrl` sees the URL the server answered from (after any redirect), on an
+ *  error response too. */
 async function propfind<T>(
   http: HttpContext<T>,
   creds: T,
   path: string,
   depth: 0 | 1,
   props: string,
+  onUrl?: (url: string) => void,
 ): Promise<{ xml: string; url: string }> {
   let url = '';
   const xml = await http.request<string>(creds, {
@@ -178,34 +182,85 @@ async function propfind<T>(
     parse: 'text',
     onResponse: (meta) => {
       url = meta.url;
+      onUrl?.(meta.url);
     },
   });
   return { xml: xml ?? '', url };
 }
 
 /** The absolute URL held in property `prop` of the first response that has it. */
-function hrefProperty(provider: ProviderId, xml: string, base: string, prop: string): string {
+function hrefIn(xml: string, base: string, prop: string): string | undefined {
   for (const r of davResponses(xml)) {
     const inner = davProp(r.props, prop);
     const href = inner !== undefined ? davProp(inner, 'href') : undefined;
     if (href) return new URL(unescapeXml(href.trim()), base).toString();
   }
-  throw new UnibookingError({
+  return undefined;
+}
+
+function notReported(provider: ProviderId, prop: string): UnibookingError {
+  return new UnibookingError({
     provider,
     code: 'UPSTREAM',
     message: `CalDAV discovery: the server did not report ${prop}`,
   });
 }
 
-/** The principal URL for the credentials, found from the server root. This is
- *  also the cheapest authenticated request a CalDAV server offers. */
+/** `hrefIn`, or UPSTREAM when no response has it. */
+function hrefProperty(provider: ProviderId, xml: string, base: string, prop: string): string {
+  const href = hrefIn(xml, base, prop);
+  if (href === undefined) throw notReported(provider, prop);
+  return href;
+}
+
+const PRINCIPAL_PROP = '<d:current-user-principal/>';
+
+/** Statuses a server answers PROPFIND with where it serves no DAV: no such
+ *  resource there, or no PROPFIND there. Discovery then tries the well-known
+ *  URI; a rejected password (401) or any other failure is the answer. */
+const NOT_DAV_HERE = new Set([404, 405, 501]);
+
+/**
+ * The principal URL for the credentials, found from the configured server
+ * URL. This is also the cheapest authenticated request a CalDAV server offers.
+ *
+ * Many servers answer DAV only at a deeper path and advertise it through
+ * `/.well-known/caldav` (RFC 6764 §5), usually as a redirect the HTTP layer
+ * follows. So when the server URL names no principal, that URI on the same
+ * origin is asked too. If it names none either, discovery fails as it would
+ * have without it, unless the endpoint it leads to rejected the credentials.
+ */
 export async function findPrincipal<T>(
   http: HttpContext<T>,
   creds: T,
   provider: ProviderId,
 ): Promise<string> {
-  const { xml, url } = await propfind(http, creds, '', 0, '<d:current-user-principal/>');
-  return hrefProperty(provider, xml, url, 'current-user-principal');
+  let reached = '';
+  const ask = (path: string) =>
+    propfind(http, creds, path, 0, PRINCIPAL_PROP, (url) => {
+      reached = url;
+    });
+  let failure: unknown;
+  try {
+    const { xml, url } = await ask('');
+    const href = hrefIn(xml, url, 'current-user-principal');
+    if (href !== undefined) return href;
+    failure = notReported(provider, 'current-user-principal');
+  } catch (e) {
+    if (!isUnibookingError(e) || e.httpStatus === undefined || !NOT_DAV_HERE.has(e.httpStatus)) {
+      throw e;
+    }
+    failure = e;
+  }
+  if (!reached) throw failure;
+  try {
+    const { xml, url } = await ask(new URL('/.well-known/caldav', reached).toString());
+    const href = hrefIn(xml, url, 'current-user-principal');
+    if (href !== undefined) return href;
+  } catch (e) {
+    if (isUnibookingError(e) && e.code === 'AUTH') throw e;
+  }
+  throw failure;
 }
 
 /** The account's calendar home: the collection new calendars are made in,

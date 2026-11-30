@@ -19,5 +19,7 @@ export interface WixWebhookInput {
 export async function verifyWixWebhook(
   input: WixWebhookInput,
 ): Promise<Record<string, any> | null> {
+  // A body that is not a string is an unsigned request, not a crash.
+  if (typeof input.jwt !== 'string') return null;
   return verifyRs256Jwt(input.jwt.trim(), input.publicKey);
 }

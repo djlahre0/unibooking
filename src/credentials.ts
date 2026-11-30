@@ -344,9 +344,21 @@ export const PROVIDER_CREDENTIALS: Record<ProviderId, CredentialSet[]> = {
   ],
 };
 
+/**
+ * `PROVIDER_CREDENTIALS[provider]`, reading own properties only. A provider id
+ * is caller input at runtime, and a plain index finds `constructor`, `toString`
+ * and `__proto__` on `Object.prototype`, which would then pass for a provider's
+ * credential sets. An id that is no provider has no sets, so the helpers below
+ * answer for it (no kinds, no required fields, no match, every key secret)
+ * rather than throwing a raw TypeError on `undefined`.
+ */
+function credentialSets(provider: ProviderId): CredentialSet[] {
+  return Object.hasOwn(PROVIDER_CREDENTIALS, provider) ? PROVIDER_CREDENTIALS[provider] : [];
+}
+
 /** The ways this provider can authenticate. More than one only for Acuity. */
 export function authKinds(provider: ProviderId): AuthKind[] {
-  return PROVIDER_CREDENTIALS[provider].map((s) => s.kind);
+  return credentialSets(provider).map((s) => s.kind);
 }
 
 /**
@@ -354,7 +366,7 @@ export function authKinds(provider: ProviderId): AuthKind[] {
  * credential set is used: the one a consumer should offer by default.
  */
 export function requiredCredentials(provider: ProviderId, kind?: AuthKind): CredentialField[] {
-  const sets = PROVIDER_CREDENTIALS[provider];
+  const sets = credentialSets(provider);
   const set = kind ? sets.find((s) => s.kind === kind) : sets[0];
   return set ? set.fields.filter((f) => f.required) : [];
 }
@@ -364,20 +376,29 @@ export function requiredCredentials(provider: ProviderId, kind?: AuthKind): Cred
  * This is how a provider with alternatives (Acuity) is resolved: whichever
  * complete set the consumer actually supplied. Undefined when none is
  * satisfied, which the caller turns into an error naming what is missing.
+ *
+ * Present means a string with something in it besides whitespace. A blank
+ * form field, or a number or object out of a JSON store, is not a credential.
  */
 export function matchCredentialSet(
   provider: ProviderId,
   fields: Readonly<Record<string, string | undefined>>,
 ): CredentialSet | undefined {
-  return PROVIDER_CREDENTIALS[provider].find((set) =>
-    set.fields.every((f) => !f.required || !!fields[f.key]),
+  return credentialSets(provider).find((set) =>
+    set.fields.every((f) => !f.required || hasValue(fields[f.key])),
   );
+}
+
+/** A non-empty string once trimmed. Takes `unknown`: stored values are only
+ *  typed as strings, and are whatever the store hands back. */
+function hasValue(v: unknown): boolean {
+  return typeof v === 'string' && v.trim() !== '';
 }
 
 /** Whether a given key is secret for this provider. Unknown keys are treated
  *  as secret: guessing "not secret" is the mistake that leaks. */
 export function isSecretField(provider: ProviderId, key: string): boolean {
-  for (const set of PROVIDER_CREDENTIALS[provider]) {
+  for (const set of credentialSets(provider)) {
     const field = set.fields.find((f) => f.key === key);
     if (field) return field.secret;
   }

@@ -10,12 +10,12 @@ export type ErrorCode =
   | 'FORBIDDEN' // 403: authenticated but not allowed / missing scope
   | 'NOT_FOUND' // 404/410: booking or resource does not exist
   | 'CONFLICT' // 409/412: slot already taken / duplicate / version (ETag) conflict
-  | 'RATE_LIMIT' // 429: throttled; see retryAfterMs
-  | 'INVALID_INPUT' // 400/422: the request was malformed or rejected
-  | 'UNSUPPORTED' // capability not offered by this provider
+  | 'RATE_LIMIT' // 429 (and 425 Too Early): throttled; see retryAfterMs
+  | 'INVALID_INPUT' // 400/422 and any other 4xx: the request was malformed or rejected
+  | 'UNSUPPORTED' // capability not offered by this provider (or HTTP 501)
   | 'UPSTREAM' // 5xx or an unexpected/unparseable provider response
   | 'NETWORK' // the request never completed (DNS, connection, fetch threw)
-  | 'TIMEOUT'; // the request was aborted after ClientOptions.timeoutMs
+  | 'TIMEOUT'; // aborted after ClientOptions.timeoutMs, or HTTP 408
 
 export interface UnibookingErrorInit {
   provider: ProviderId;
@@ -82,8 +82,26 @@ export function codeForStatus(status: number): ErrorCode {
       return 'CONFLICT';
     case 429:
       return 'RATE_LIMIT';
+    // 408 Request Timeout: the server gave up waiting for the request, so it
+    // was never acted on and a retry may succeed.
+    case 408:
+      return 'TIMEOUT';
+    // 425 Too Early (RFC 8470): the server refused to process a request that
+    // might be replayed and asks for it again later. Like 429 it is "not now,
+    // nothing done", not a server fault, so it is the retryable RATE_LIMIT
+    // rather than UPSTREAM.
+    case 425:
+      return 'RATE_LIMIT';
+    // 501 Not Implemented: the provider does not offer this at all, and asking
+    // again will not change that.
+    case 501:
+      return 'UNSUPPORTED';
     default:
-      // Unmapped 4xx and all 5xx fall through to UPSTREAM.
+      // Any other 4xx is a request the provider refused as sent (402, 405, 413,
+      // 415, ...): re-sending it unchanged cannot succeed, so it must not reach
+      // the retryable UPSTREAM.
+      if (status >= 400 && status < 500) return 'INVALID_INPUT';
+      // The rest of 5xx, and any other non-OK status.
       return 'UPSTREAM';
   }
 }

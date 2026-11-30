@@ -1,5 +1,5 @@
 import type { Booking, BookingChange, BookingStatus, Customer } from '../types';
-import { defineAdapter, probeConnection, unsupported } from '../adapter-kit';
+import { basicAuth, defineAdapter, probeConnection, unsupported } from '../adapter-kit';
 import { UnibookingError, isUnibookingError } from '../errors';
 import {
   allDayDates,
@@ -199,8 +199,8 @@ function notFound(id: string): UnibookingError {
  * shifted to the occurrence. Excluded starts have none. Where the rule can be
  * expanded exactly (a DTSTART not anchored in a TZID, and a rule
  * `expandRecurrence` models), a start the rule never produces has none either;
- * otherwise the id is trusted, since UTC-stepped expansion of a zoned series
- * drifts by an hour across DST.
+ * otherwise the id is trusted, since a server expands a zoned series with the
+ * VTIMEZONE it stores, whose rules need not be the platform's.
  */
 function occurrenceIn(events: VEvent[], ref: OccurrenceRef): VEvent | undefined {
   const at = Date.parse(ref.instant);
@@ -214,7 +214,13 @@ function occurrenceIn(events: VEvent[], ref: OccurrenceRef): VEvent | undefined 
   const durationMs = Date.parse(master.end) - Date.parse(master.start);
   const zoned = /^DTSTART;[^:\n]*TZID=/im.test(master.raw);
   if (!zoned) {
-    const expanded = expandRecurrence(master, ref.instant, new Date(at + 1).toISOString());
+    // A window `at` is strictly inside: an occurrence with no duration (no
+    // DTEND or DURATION) overlaps none that merely starts at `at`.
+    const expanded = expandRecurrence(
+      master,
+      new Date(at - 1).toISOString(),
+      new Date(at + 1).toISOString(),
+    );
     const modelled = !(expanded.length === 1 && expanded[0] === master);
     if (modelled && !expanded.some((ev) => ev.start !== undefined && Date.parse(ev.start) === at)) {
       return undefined;
@@ -227,7 +233,46 @@ function occurrenceIn(events: VEvent[], ref: OccurrenceRef): VEvent | undefined 
     recurrenceInstant: ref.instant,
   };
   delete occurrence.rrule;
+  delete occurrence.startZone;
   return occurrence;
+}
+
+/**
+ * The VEVENTs of one resource as `listBookings` reports them. Server-expanded
+ * instances carry no RRULE and pass through untouched. A server that ignored
+ * `<C:expand>` returns the stored resource instead: the master (RRULE intact)
+ * and every override it holds, whatever the window. Then the master is expanded
+ * locally to its in-window occurrences (the client-side RRULE fallback), an
+ * override stands in for the occurrence it replaces, so that one is not listed
+ * twice (at its old time and its new), and an override is kept only when its
+ * own time overlaps the window, the test the expansion applies to the rest of
+ * the series. A cancelled override is still listed, as a cancelled booking.
+ */
+function listedEvents(events: VEvent[], range: { start: string; end: string }): VEvent[] {
+  const unexpanded = events.some((ev) => ev.rrule !== undefined && ev.recurrenceId === undefined);
+  if (!unexpanded) return events;
+  const from = Date.parse(range.start);
+  const to = Date.parse(range.end);
+  const replaced = new Set(
+    events.flatMap((ev) =>
+      ev.recurrenceInstant !== undefined ? [Date.parse(ev.recurrenceInstant)] : [],
+    ),
+  );
+  return events.flatMap((ev) => {
+    if (ev.recurrenceInstant !== undefined) {
+      const inWindow =
+        ev.start !== undefined &&
+        ev.end !== undefined &&
+        Date.parse(ev.end) > from &&
+        Date.parse(ev.start) < to;
+      return inWindow ? [ev] : [];
+    }
+    // A rule the fallback does not model comes back as the master itself.
+    return expandRecurrence(ev, range.start, range.end).filter(
+      (occ) =>
+        occ.recurrenceInstant === undefined || !replaced.has(Date.parse(occ.recurrenceInstant)),
+    );
+  });
 }
 
 function calendarQuery(startBasic: string, endBasic: string): string {
@@ -295,7 +340,7 @@ export const apple = defineAdapter<AppleCredentials>({
   // names: iCloud answers from per-account partition hosts. Calendar writes
   // that take a caller-supplied URL are confined by `assertOwnCalendar`.
   allowCrossOrigin: true,
-  auth: (c) => ({ headers: { authorization: `Basic ${btoa(`${c.username}:${c.appPassword}`)}` } }),
+  auth: (c) => ({ headers: { authorization: `Basic ${basicAuth(c.username, c.appPassword)}` } }),
   build: (http) => ({
     async checkConnection() {
       const c = await http.resolve();
@@ -531,12 +576,11 @@ export const apple = defineAdapter<AppleCredentials>({
       let bookings = parseCalendarEntries(xml).flatMap((entry) => {
         const name = entry.href ? resourceNameFromHref(entry.href) : undefined;
         return (
-          parseICS(entry.ics)
-            // Client-side RRULE fallback: a server-expanded instance has no RRULE
-            // and passes through untouched, but a server that ignored `<C:expand>`
-            // returns the master (RRULE intact): expand it locally to the right
-            // in-window occurrences. All occurrences of one resource keep its id.
-            .flatMap((ev) => expandRecurrence(ev, query.range.start, query.range.end))
+          // Client-side RRULE fallback: a server-expanded instance has no RRULE
+          // and passes through untouched, but a server that ignored `<C:expand>`
+          // returns the master (RRULE intact): expand it locally to the right
+          // in-window occurrences. All occurrences of one resource keep its id.
+          listedEvents(parseICS(entry.ics), query.range)
             .filter((ev) => ev.start !== undefined && ev.end !== undefined)
             .map((ev) => {
               // One occurrence of a series is addressed on its own, so an

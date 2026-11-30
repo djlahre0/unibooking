@@ -51,6 +51,63 @@ function uuidFromUri(uriOrId: string): string {
   return seg || uriOrId;
 }
 
+/** The same instant in UTC (`Z`). Calendly documents its time parameters as
+ *  UTC ("The start time in UTC", "This time should use the UTC timezone"), so a
+ *  caller's `-04:00` instant is re-expressed rather than forwarded verbatim. An
+ *  instant already in `Z` is sent as given, keeping any sub-millisecond digits. */
+function toUtc(instant: string): string {
+  if (instant.endsWith('Z')) return instant;
+  const ms = Date.parse(instant);
+  if (Number.isNaN(ms)) return instant;
+  return new Date(ms).toISOString().replace('.000Z', 'Z');
+}
+
+/** Upper bound on `/invitees` pages read for one event. */
+const INVITEE_MAX_PAGES = 50;
+
+/**
+ * The event's invitees that have not cancelled, across every page.
+ *
+ * `/invitees` lists cancelled invitees too, oldest first, so `collection[0]` can
+ * be someone who already left: taking it rebooked (or flagged) the wrong
+ * person. A group event also has several active invitees, which callers must
+ * see to avoid acting on all of them.
+ */
+async function activeInvitees(
+  http: HttpContext<CalendlyCredentials>,
+  c: CalendlyCredentials,
+  uuid: string,
+): Promise<any[]> {
+  const active: any[] = [];
+  let pageToken: string | undefined;
+  for (let page = 0; page < INVITEE_MAX_PAGES; page++) {
+    const res = await http.request(c, {
+      path: `scheduled_events/${enc(uuid)}/invitees`,
+      query: { page_token: pageToken },
+    });
+    for (const inv of asArray(res?.collection, 'calendly', 'invitees')) {
+      if (mapStatus(inv?.status) !== 'cancelled') active.push(inv);
+    }
+    const next = res?.pagination?.next_page_token;
+    if (typeof next !== 'string' || !next || next === pageToken) return active;
+    pageToken = next;
+  }
+  throw new UnibookingError({
+    provider: 'calendly',
+    code: 'UPSTREAM',
+    message: `event ${uuid} has more than ${INVITEE_MAX_PAGES} pages of invitees`,
+  });
+}
+
+/** Whether a failed create may still have booked: no response at all (a
+ *  timeout or network failure), a 5xx, or a 2xx whose body could not be used.
+ *  A 4xx, 408 and 429 included, is the server saying it did not act. Same rule
+ *  as `withRetry` applies to a cancel. */
+function createMayHaveLanded(e: UnibookingError): boolean {
+  if (e.code !== 'TIMEOUT' && e.code !== 'NETWORK' && e.code !== 'UPSTREAM') return false;
+  return e.httpStatus === undefined || e.httpStatus < 400 || e.httpStatus >= 500;
+}
+
 function mapStatus(s: unknown): BookingStatus {
   switch (String(s).toLowerCase()) {
     case 'active':
@@ -137,6 +194,10 @@ async function createEventInvitee(
   args: {
     eventType: string;
     start: string;
+    /** The requested end; only used if the new event cannot be read back. */
+    end: string;
+    /** Title for that same fallback (the event's own name is unknown then). */
+    title?: string;
     customer: Customer | undefined;
     timezone?: string;
     providerOptions?: Record<string, unknown>;
@@ -155,7 +216,7 @@ async function createEventInvitee(
     body: {
       event_type: args.eventType,
       // Calendly wants a UTC instant that is a currently-open slot.
-      start_time: args.start,
+      start_time: toUtc(args.start),
       invitee: {
         email: args.customer.email,
         // `name` and `timezone` are required by the Create Event Invitee API and
@@ -175,7 +236,34 @@ async function createEventInvitee(
   // references its event by URI: handle both.
   if (typeof resource.start_time === 'string') return toBookingFromEvent(resource);
   const eventUri = resource.event ?? resource.uri;
-  return getEvent(http, c, String(eventUri ?? ''));
+  if (typeof eventUri !== 'string' || !eventUri) {
+    // The booking exists but nothing names it. A retryable code here would let
+    // `withRetry` book the invitee a second time, so say so as CONFLICT.
+    throw new UnibookingError({
+      provider: 'calendly',
+      code: 'CONFLICT',
+      message:
+        'Calendly created the invitee but returned no event reference; check the host calendar before booking again',
+    });
+  }
+  try {
+    return await getEvent(http, c, eventUri);
+  } catch {
+    // The create already succeeded, so a failed read-back must not become a
+    // failed booking: the caller would have no id, and a retry (by hand or by
+    // `withRetry`, for NETWORK/TIMEOUT/UPSTREAM) would book again while the
+    // first booking is live. Report what the request and the 201 already say.
+    return {
+      id: uuidFromUri(eventUri),
+      provider: 'calendly',
+      title: args.title || 'Meeting',
+      range: { start: toUtc(args.start), end: toUtc(args.end) },
+      serviceId: args.eventType,
+      status: 'confirmed',
+      ...(typeof resource.created_at === 'string' ? { createdAt: resource.created_at } : {}),
+      raw: resource,
+    };
+  }
 }
 
 export const calendly = defineAdapter<CalendlyCredentials>({
@@ -272,6 +360,8 @@ export const calendly = defineAdapter<CalendlyCredentials>({
       return createEventInvitee(http, c, {
         eventType,
         start: input.range.start,
+        end: input.range.end,
+        title: input.title,
         customer: input.customer,
         ...(input.range.timezone ? { timezone: input.range.timezone } : {}),
         ...(input.providerOptions ? { providerOptions: input.providerOptions } : {}),
@@ -300,8 +390,21 @@ export const calendly = defineAdapter<CalendlyCredentials>({
         // create endpoint requires: across to the new booking.
         let customer: Customer | undefined;
         let inviteeTimezone: string | undefined;
-        const invitees = await http.request(c, { path: `scheduled_events/${enc(uuid)}/invitees` });
-        const first = asArray(invitees?.collection, 'calendly', 'invitees')[0];
+        const active = await activeInvitees(http, c, uuid);
+        if (active.length > 1) {
+          // The old side of a reschedule is cancelling the EVENT, and Calendly
+          // has no per-invitee cancel: on a group event that silently cancelled
+          // every other invitee. Naming one invitee cannot change that, so this
+          // is refused outright, before anything is booked or cancelled.
+          throw new UnibookingError({
+            provider: 'calendly',
+            code: 'UNSUPPORTED',
+            message:
+              `event ${uuid} has ${active.length} active invitees; rescheduling cancels the whole ` +
+              'event, so one invitee cannot be moved without cancelling the others',
+          });
+        }
+        const first = active[0];
         if (first?.email) {
           customer = {
             email: String(first.email),
@@ -311,13 +414,35 @@ export const calendly = defineAdapter<CalendlyCredentials>({
             inviteeTimezone = first.timezone;
         }
         const timezone = input.range.timezone ?? inviteeTimezone;
-        const rebooked = await createEventInvitee(http, c, {
-          eventType,
-          start: input.range.start,
-          customer,
-          ...(timezone ? { timezone } : {}),
-          ...(input.providerOptions ? { providerOptions: input.providerOptions } : {}),
-        });
+        let rebooked: Booking;
+        try {
+          rebooked = await createEventInvitee(http, c, {
+            eventType,
+            start: input.range.start,
+            end: input.range.end,
+            ...(typeof current.name === 'string' ? { title: current.name } : {}),
+            customer,
+            ...(timezone ? { timezone } : {}),
+            ...(input.providerOptions ? { providerOptions: input.providerOptions } : {}),
+          });
+        } catch (e) {
+          // A create that may have landed (its response was lost, or a 5xx or
+          // unreadable 2xx came back) left as a retryable code lets `withRetry`
+          // run the whole reschedule again: a second new booking, or one
+          // nobody reports beside the live original. A refusal (4xx, 408, 429)
+          // booked nothing and is safe to re-run, so it is left as it is.
+          if (!(e instanceof UnibookingError) || !createMayHaveLanded(e)) throw e;
+          throw new UnibookingError({
+            provider: 'calendly',
+            code: 'CONFLICT',
+            message:
+              `reschedule outcome unknown: creating the new booking failed (${e.message}), so it ` +
+              `may or may not exist, and the original ${uuid} was not cancelled; check the host ` +
+              `calendar before rescheduling again, and if the new booking exists, cancel the ` +
+              `original with cancelBooking('${uuid}')`,
+            cause: e,
+          });
+        }
         try {
           await http.request(c, {
             method: 'POST',
@@ -359,12 +484,38 @@ export const calendly = defineAdapter<CalendlyCredentials>({
       if (input.status === 'no_show') {
         const uuid = uuidFromUri(id);
         // A no-show rides on the INVITEE, not the event: read the event's
-        // invitees and flag the first one. `invitee_no_shows` returns an
+        // active invitees and flag the one meant. `invitee_no_shows` returns an
         // InviteeNoShow resource (uri/invitee/created_at), no start_time, so
         // discard it and re-read the event, like the cancellation branch does.
-        const invitees = await http.request(c, { path: `scheduled_events/${enc(uuid)}/invitees` });
-        const first = asArray(invitees?.collection, 'calendly', 'invitees')[0];
-        const inviteeUri = reqString(String(first?.uri ?? ''), 'calendly', 'invitees[0].uri');
+        const active = await activeInvitees(http, c, uuid);
+        // On a group event the caller names the invitee (its URI or uuid),
+        // as `providerOptions.invitee`: the field `invitee_no_shows` takes.
+        const want = input.providerOptions?.invitee;
+        let target: any;
+        if (want !== undefined) {
+          const wanted = typeof want === 'string' ? uuidFromUri(want) : '';
+          target = wanted
+            ? active.find((inv) => uuidFromUri(String(inv?.uri ?? '')) === wanted)
+            : undefined;
+          if (!target) {
+            throw new UnibookingError({
+              provider: 'calendly',
+              code: 'NOT_FOUND',
+              message: `${String(want)} is not an active invitee of event ${uuid}`,
+            });
+          }
+        } else if (active.length > 1) {
+          throw new UnibookingError({
+            provider: 'calendly',
+            code: 'INVALID_INPUT',
+            message:
+              `event ${uuid} has ${active.length} active invitees; name the no-show as ` +
+              `providerOptions.invitee (one of: ${active.map((inv) => String(inv?.uri)).join(', ')})`,
+          });
+        } else {
+          target = active[0];
+        }
+        const inviteeUri = reqString(String(target?.uri ?? ''), 'calendly', 'invitees[0].uri');
         await http.request(c, {
           method: 'POST',
           path: 'invitee_no_shows',
@@ -391,8 +542,24 @@ export const calendly = defineAdapter<CalendlyCredentials>({
 
     async listBookings(query) {
       assertValidRange(query.range, 'calendly');
+      // Calendly has no customer ids: an invitee is known by email, which is
+      // what `invitee_email` filters on server-side. Anything else cannot be
+      // filtered, and ignoring it returned every invitee's bookings.
+      const customerEmail = query.customerId;
+      if (customerEmail !== undefined && !customerEmail.includes('@')) {
+        throw new UnibookingError({
+          provider: 'calendly',
+          code: 'INVALID_INPUT',
+          message: `Calendly filters bookings by invitee email; customerId "${customerEmail}" is not an email`,
+        });
+      }
       const c = await http.resolve();
-      let userUri = c.user;
+      // staffId is a host's user URI. `user` may name another user only
+      // together with `organization` (an admin's org-wide listing); on its own
+      // it is limited to the token's own user, so there the filter is applied
+      // to each page instead (`event_memberships` lists an event's hosts).
+      const staff = query.staffId;
+      let userUri = c.organization && staff ? staff : c.user;
       if (!userUri && !c.organization) {
         const me = await http.request(c, { path: 'users/me' });
         userUri = reqString(String(me?.resource?.uri ?? ''), 'calendly', 'users/me.uri');
@@ -402,8 +569,9 @@ export const calendly = defineAdapter<CalendlyCredentials>({
         query: {
           ...(userUri ? { user: userUri } : {}),
           ...(c.organization ? { organization: c.organization } : {}),
-          min_start_time: query.range.start,
-          max_start_time: query.range.end,
+          ...(customerEmail !== undefined ? { invitee_email: customerEmail } : {}),
+          min_start_time: toUtc(query.range.start),
+          max_start_time: toUtc(query.range.end),
           // Documented max is 100; clamp rather than let an upstream 400 through.
           count: Math.min(query.limit ?? 50, 100),
           page_token: query.pageToken,
@@ -412,9 +580,16 @@ export const calendly = defineAdapter<CalendlyCredentials>({
             : {}),
         },
       });
-      const bookings = asArray(res?.collection, 'calendly', 'scheduled_events').map(
-        toBookingFromEvent,
-      );
+      let events = asArray(res?.collection, 'calendly', 'scheduled_events');
+      if (staff) {
+        const host = uuidFromUri(staff);
+        events = events.filter(
+          (ev: any) =>
+            Array.isArray(ev?.event_memberships) &&
+            ev.event_memberships.some((m: any) => uuidFromUri(String(m?.user ?? '')) === host),
+        );
+      }
+      const bookings = events.map(toBookingFromEvent);
       const next = res?.pagination?.next_page_token;
       return { bookings, ...(typeof next === 'string' && next ? { nextPageToken: next } : {}) };
     },
@@ -444,7 +619,11 @@ export const calendly = defineAdapter<CalendlyCredentials>({
       const c = await http.resolve();
       const res = await http.request(c, {
         path: 'event_type_available_times',
-        query: { event_type: eventType, start_time: query.range.start, end_time: query.range.end },
+        query: {
+          event_type: eventType,
+          start_time: toUtc(query.range.start),
+          end_time: toUtc(query.range.end),
+        },
       });
       const times = asArray(res?.collection, 'calendly', 'available_times');
       return times.flatMap((t: any): AvailabilitySlot[] => {

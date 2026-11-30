@@ -131,6 +131,9 @@ describe('zenoti flows', () => {
 
   it('cancelBooking looks up invoice then cancels', async () => {
     intercept('GET', '/v1/appointments/appt1', APPT);
+    intercept('GET', '/v1/invoices/inv1', {
+      invoice: { invoice_items: [{ invoice_item_id: 'inv-item-1' }] },
+    });
     intercept('PUT', '/v1/invoices/inv1/cancel', '');
     await expect(makeClient().cancelBooking('appt1', { reason: 'x' })).resolves.toBeUndefined();
   });

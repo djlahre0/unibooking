@@ -397,7 +397,7 @@ describe('wix: contact resolution + non-reschedule updates', () => {
 
     const client = wix({ accessToken: 't' });
     // No cancel interceptor: the invalid request must never be sent.
-    await expect(client.cancelBooking('B1')).rejects.toMatchObject({ code: 'UPSTREAM' });
+    await expect(client.cancelBooking('B1')).rejects.toMatchObject({ code: 'NOT_FOUND' });
     agent.assertNoPendingInterceptors();
   });
 

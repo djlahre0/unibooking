@@ -125,11 +125,38 @@ function toBookerDate(instant: string, zone: string): string {
   return `/Date(${epoch})/`;
 }
 
-/** Booker's date-only parameters (FromStartDate / ToStartDate). */
+/** Booker's date-only parameters (FromStartDate / ToStartDate): the location's
+ *  calendar date, sent as its midnight in `/Date(...)/` form. booker_ruby sends
+ *  every Date param that way (`build_params` -> `time_to_booker_datetime`),
+ *  re-reading midnight's wall clock as Eastern like every other write. */
 function toBookerDay(instant: string, zone: string): string {
   const ms = Date.parse(instant);
   const offset = zoneOffsetMinutes(zone, new Date(ms)) ?? 0;
-  return formatWithOffset(ms, offset).slice(0, 10);
+  const midnight = `${formatWithOffset(ms, offset).slice(0, 10)}T00:00:00`;
+  const asEastern = localToInstant(midnight, SERVER_ZONE, (at) => formatWithOffset(at, 0));
+  return `/Date(${asEastern !== undefined ? Date.parse(asEastern) : ms})/`;
+}
+
+/** Separator of a canonical class id, `<ClassInstanceID>@<start instant>`.
+ *  Booker has no get-one class path, so the start rides in the id to tell the
+ *  lookup which window to search, the way Acuity's class ids do. */
+const CLASS_ID_SEP = '@';
+
+/** The ClassInstanceID and, for ids minted since the start was added, the
+ *  class start. A bare id is the v1.0.0 form and is still accepted. */
+function parseClassId(id: string): { instanceId: string; start?: string } {
+  const cut = id.indexOf(CLASS_ID_SEP);
+  if (cut < 0) return { instanceId: id };
+  const instanceId = id.slice(0, cut);
+  const start = id.slice(cut + 1);
+  if (!instanceId || Number.isNaN(Date.parse(start))) {
+    throw new UnibookingError({
+      provider: 'booker',
+      code: 'INVALID_INPUT',
+      message: `malformed class id "${id}"; expected "<ClassInstanceID>@<start instant>"`,
+    });
+  }
+  return { instanceId, start };
 }
 
 function mapStatus(a: Record<string, unknown>): BookingStatus {
@@ -191,7 +218,13 @@ function toBooking(raw: unknown, zone: string): Booking {
     provider: 'booker',
     title,
     range: { start, end, timezone: zone },
-    ...(employee.ID !== undefined ? { staffId: String(employee.ID) } : {}),
+    // The gem's Appointment model carries a top-level EmployeeID beside the
+    // Employee object; either identifies the staff member.
+    ...(employee.ID !== undefined
+      ? { staffId: String(employee.ID) }
+      : a.EmployeeID != null
+        ? { staffId: String(a.EmployeeID) }
+        : {}),
     ...(treatment.ID !== undefined ? { serviceId: String(treatment.ID) } : {}),
     ...(a.CustomerID !== undefined || customerName || customer.Email
       ? {
@@ -268,8 +301,9 @@ function toClassSession(raw: unknown, zone: string): ClassSession {
   const hasBooked = Number.isFinite(booked) && booked >= 0;
   const name = typeof treatment.Name === 'string' ? treatment.Name : '';
   const price = money(k.Price);
+  const instanceId = reqString(String(k.ID ?? ''), 'booker', 'classInstance.ID');
   return {
-    id: reqString(String(k.ID ?? ''), 'booker', 'classInstance.ID'),
+    id: `${instanceId}${CLASS_ID_SEP}${start}`,
     provider: 'booker',
     ...(treatment.ID !== undefined ? { serviceId: String(treatment.ID) } : {}),
     title: name || 'Class',
@@ -410,6 +444,32 @@ export const booker = defineAdapter<BookerCredentials>({
       };
     };
 
+    // Shared by getClass and enrollInClass. An id carrying its start is looked
+    // up in the day either side of it, so any class listClasses can return is
+    // found; a bare v1.0.0 id can only be searched for in the default window.
+    const findClass = async (c: BookerCredentials, id: string): Promise<ClassSession> => {
+      const { instanceId, start } = parseClassId(id);
+      const day = 24 * 60 * 60 * 1000;
+      const window =
+        start !== undefined
+          ? {
+              from: new Date(Date.parse(start) - day).toISOString(),
+              to: new Date(Date.parse(start) + day).toISOString(),
+            }
+          : defaultWindow();
+      const found = (await fetchClasses(c, window.from, window.to)).find(
+        (k) => parseClassId(k.id).instanceId === instanceId,
+      );
+      if (found === undefined) {
+        throw new UnibookingError({
+          provider: 'booker',
+          code: 'NOT_FOUND',
+          message: `class ${id} not found`,
+        });
+      }
+      return found;
+    };
+
     return {
       async checkConnection() {
         const c = await http.resolve();
@@ -489,23 +549,38 @@ export const booker = defineAdapter<BookerCredentials>({
         // Walk the window page by page. Reading only the first page reported a
         // real appointment as NOT_FOUND at any location with more than one
         // page of appointments in the window, i.e. almost every live salon.
-        let found: Record<string, any> | undefined;
-        for (let page = 1; page <= LOOKUP_MAX_PAGES && found === undefined; page++) {
+        // The walk ends at an EMPTY page, as booker_ruby's paginated_request
+        // does: a short page is not the last one if Booker clamped PageSize
+        // (the gem notes /appointments returning less than asked for).
+        for (let page = 1; page <= LOOKUP_MAX_PAGES; page++) {
           const rows = results(
             await listAppointments(c, from, to, LOOKUP_PAGE_SIZE, String(page)),
             'Appointments',
           ).map((raw) => asRecord(raw, 'booker', 'appointment'));
-          found = rows.find((a) => String(a.ID ?? '') === id);
-          if (rows.length < LOOKUP_PAGE_SIZE) break;
+          const found = rows.find((a) => String(a.ID ?? '') === id);
+          if (found !== undefined) return toBooking(found, zone);
+          // NOT_FOUND only when the list actually ended.
+          if (rows.length === 0) {
+            throw new UnibookingError({
+              provider: 'booker',
+              code: 'NOT_FOUND',
+              message: `appointment ${id} not found`,
+            });
+          }
         }
-        if (found === undefined) {
-          throw new UnibookingError({
-            provider: 'booker',
-            code: 'NOT_FOUND',
-            message: `appointment ${id} not found`,
-          });
-        }
-        return toBooking(found, zone);
+        // The last allowed page still had rows, so the appointment may be on a
+        // later one: as with the kit's other get-by-id walks, that is not
+        // NOT_FOUND, and re-walking the same pages (a retry) cannot change it.
+        throw new UnibookingError({
+          provider: 'booker',
+          code: 'UNSUPPORTED',
+          message:
+            `appointment ${id} was not in the first ${LOOKUP_MAX_PAGES} pages ` +
+            `(${LOOKUP_MAX_PAGES * LOOKUP_PAGE_SIZE} appointments) of the ${LOOKUP_WINDOW_DAYS}-day ` +
+            'window either side of now and the list goes on, so the search was cut short: it may ' +
+            'still exist. booker has no by-id lookup; page through listBookings yourself over a ' +
+            'narrower range, following nextPageToken, to find it.',
+        });
       },
 
       // Booker's only documented appointment mutation is `appointment/confirm`.
@@ -541,14 +616,20 @@ export const booker = defineAdapter<BookerCredentials>({
         );
         const bookings = results(res, 'Appointments').map((raw) => toBooking(raw, zone));
         // Booker filters by whole DATES, so both edge days come back entire.
-        const trimmed = bookingsWithinRange(bookings, query.range);
+        // FindAppointments has no employee or customer filter (none in the
+        // gem), so those are applied to each page here.
+        const trimmed = bookingsWithinRange(bookings, query.range).filter(
+          (b) =>
+            (query.staffId === undefined || b.staffId === query.staffId) &&
+            (query.customerId === undefined || b.customer?.id === query.customerId),
+        );
         const page = Number(query.pageToken ?? '1');
         const current = Number.isFinite(page) && page > 0 ? page : 1;
-        // Booker reports no cursor; advance while a full page came back.
-        const pageSize = query.limit ?? 100;
+        // Booker reports no cursor. Advance until an EMPTY page, as the gem
+        // does: a short page may only mean Booker clamped PageSize.
         return {
           bookings: trimmed,
-          ...(bookings.length >= pageSize ? { nextPageToken: String(current + 1) } : {}),
+          ...(bookings.length > 0 ? { nextPageToken: String(current + 1) } : {}),
         };
       },
 
@@ -654,30 +735,13 @@ export const booker = defineAdapter<BookerCredentials>({
 
       async getClass(id) {
         const c = await http.resolve();
-        const { from, to } = defaultWindow();
-        const found = (await fetchClasses(c, from, to)).find((k) => k.id === id);
-        if (found === undefined) {
-          throw new UnibookingError({
-            provider: 'booker',
-            code: 'NOT_FOUND',
-            message: `class ${id} not found`,
-          });
-        }
-        return found;
+        return findClass(c, id);
       },
 
       async enrollInClass(input) {
         const c = await http.resolve();
         const zone = locationZone(c);
-        const { from, to } = defaultWindow();
-        const session = (await fetchClasses(c, from, to)).find((k) => k.id === input.classId);
-        if (session === undefined) {
-          throw new UnibookingError({
-            provider: 'booker',
-            code: 'NOT_FOUND',
-            message: `class ${input.classId} not found`,
-          });
-        }
+        const session = await findClass(c, input.classId);
         if (session.full) {
           // Booker has no class waitlist, so `allowWaitlist` cannot rescue this.
           throw new UnibookingError({
@@ -694,7 +758,7 @@ export const booker = defineAdapter<BookerCredentials>({
           path: 'v4.1/customer/class_appointment/create',
           body: {
             LocationID: c.locationId,
-            ClassInstanceID: input.classId,
+            ClassInstanceID: parseClassId(input.classId).instanceId,
             Customer: {
               ...(input.customer.id ? { CustomerID: input.customer.id } : {}),
               ...(input.customer.email ? { Email: input.customer.email } : {}),
@@ -729,8 +793,9 @@ export const booker = defineAdapter<BookerCredentials>({
   },
 });
 
-/** Booker's `Weekday` is a day index; the Ruby client normalises it to a
- *  Ruby wday (0 = Sunday). Accept both that and a spelled-out name. */
+/** Booker's `Weekday` is a day NAME: the Ruby client turns it into a Ruby
+ *  wday with `Date.parse(name).wday`, and its spec feeds it `'Sunday'`. A
+ *  numeric index (0 = Sunday, .NET's DayOfWeek) is accepted too. */
 function weekdayOf(value: unknown): Weekday | undefined {
   if (typeof value === 'number' && Number.isInteger(value)) {
     // 0 = Sunday .. 6 = Saturday. Anything outside that is malformed, and
@@ -746,10 +811,30 @@ function weekdayOf(value: unknown): Weekday | undefined {
   return WEEKDAYS.find((d) => d === t);
 }
 
-/** `HH:MM:SS` (the Ruby client's `%T`) or `HH:MM` -> canonical `HH:MM`. */
+/** A schedule time -> canonical `HH:MM`. Booker sends StartTime/EndTime as
+ *  .NET datetimes, `/Date(ms-0500)/`, which the Ruby client parses with the
+ *  Eastern wall-clock rule and formats `%T`: so the time of day is the epoch's
+ *  wall clock in Eastern, which is the location's own. `HH:MM(:SS)` is
+ *  accepted too. */
 function clock(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
-  const m = /^(\d{2}):(\d{2})(?::\d{2})?$/.exec(value.trim());
+  const t = value.trim();
+  const dotNet = /^\/Date\((-?\d+)(?:([+-])(\d{2})(\d{2}))?\)\/$/.exec(t);
+  if (dotNet) {
+    const ms = Number(dotNet[1]);
+    // Prefer the offset .NET wrote: a time of day often sits on
+    // DateTime.MinValue's date, where the zone database only knows Eastern's
+    // pre-1883 local mean time (-04:56) and would skew the minutes.
+    const offset = dotNet[2]
+      ? (dotNet[2] === '-' ? -1 : 1) * (Number(dotNet[3]) * 60 + Number(dotNet[4]))
+      : zoneOffsetMinutes(SERVER_ZONE, new Date(ms));
+    if (offset === null) return undefined;
+    const local = new Date(ms + offset * 60_000);
+    const hh = String(local.getUTCHours()).padStart(2, '0');
+    const mm = String(local.getUTCMinutes()).padStart(2, '0');
+    return `${hh}:${mm}`;
+  }
+  const m = /^(\d{2}):(\d{2})(?::\d{2})?$/.exec(t);
   if (!m) return undefined;
   if (Number(m[1]) > 23 || Number(m[2]) > 59) return undefined;
   return `${m[1]}:${m[2]}`;

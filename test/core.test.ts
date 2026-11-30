@@ -171,6 +171,8 @@ describe('withRetry', () => {
   it('retries createBooking when an idempotency key is present', async () => {
     let calls = 0;
     const client = fakeClient({
+      // The key only makes a replay safe on an adapter that forwards it.
+      capabilities: { ...CAPS, idempotency: true },
       createBooking: async () => {
         calls += 1;
         if (calls < 2) throw rateLimit();
@@ -202,7 +204,7 @@ describe('withRetry', () => {
     expect(sleep).toHaveBeenCalledWith(1234);
   });
 
-  it('caps an oversized retryAfterMs at maxDelayMs', async () => {
+  it('throws an oversized retryAfterMs to the caller instead of retrying early', async () => {
     const sleep = vi.fn(async () => {});
     let calls = 0;
     const client = fakeClient({
@@ -213,8 +215,13 @@ describe('withRetry', () => {
       },
     });
     const wrapped = withRetry(client, { sleep, maxDelayMs: 10_000 });
-    await wrapped.getBooking('B1');
-    expect(sleep).toHaveBeenCalledWith(10_000);
+    // Re-sending after 10s lands inside the server's 1h window; the caller
+    // gets the RATE_LIMIT, with its retryAfterMs, and decides whether to wait.
+    await expect(wrapped.getBooking('B1')).rejects.toMatchObject({
+      code: 'RATE_LIMIT',
+      retryAfterMs: 3_600_000,
+    });
+    expect(sleep).not.toHaveBeenCalled();
   });
 
   it('does NOT retry customers.findOrCreate (non-idempotent create risk)', async () => {

@@ -194,15 +194,23 @@ function appointmentId(id: string): number {
 // `Service.id` doc-comment states: the canonical id is whatever that provider's
 // write path accepts.
 const ENROLLMENT_PREFIX = 'class:';
+// A waitlist place is not a class enrolment: RemoveClientFromClass does not
+// take a client off a waiting list (RemoveFromWaitlist does, by waitlist entry
+// id). So a waitlisted enrolment carries its own tag, and `cancelBooking` can
+// route it without a lookup on every ordinary class cancel.
+const WAITLIST_PREFIX = 'waitlist:';
 
-function enrollmentId(classId: string, clientId: string): string {
-  return `${ENROLLMENT_PREFIX}${classId}:${clientId}`;
+function enrollmentId(classId: string, clientId: string, waitlisted = false): string {
+  return `${waitlisted ? WAITLIST_PREFIX : ENROLLMENT_PREFIX}${classId}:${clientId}`;
 }
 
 /** Split a tagged enrollment id, or undefined when `id` is an appointment id. */
-function parseEnrollmentId(id: string): { classId: string; clientId: string } | undefined {
-  if (!id.startsWith(ENROLLMENT_PREFIX)) return undefined;
-  const rest = id.slice(ENROLLMENT_PREFIX.length);
+function parseEnrollmentId(
+  id: string,
+): { classId: string; clientId: string; waitlisted: boolean } | undefined {
+  const prefix = [ENROLLMENT_PREFIX, WAITLIST_PREFIX].find((p) => id.startsWith(p));
+  if (prefix === undefined) return undefined;
+  const rest = id.slice(prefix.length);
   // ClientId may itself contain a colon, so split once from the left only.
   const cut = rest.indexOf(':');
   if (cut <= 0 || cut === rest.length - 1) {
@@ -212,7 +220,11 @@ function parseEnrollmentId(id: string): { classId: string; clientId: string } | 
       message: `malformed class enrollment id: "${id}"`,
     });
   }
-  return { classId: rest.slice(0, cut), clientId: rest.slice(cut + 1) };
+  return {
+    classId: rest.slice(0, cut),
+    clientId: rest.slice(cut + 1),
+    waitlisted: prefix === WAITLIST_PREFIX,
+  };
 }
 
 function classStatus(raw: Record<string, unknown>): ClassStatus {
@@ -244,7 +256,10 @@ function toClassSession(raw: unknown, tz: SiteTz): ClassSession {
   const location = asRecord(k.Location ?? {}, 'mindbody', 'class.Location');
   const capacity = num(k.MaxCapacity);
   const booked = num(k.TotalBooked);
-  const waitlistCapacity = num(k.WebCapacity);
+  // `WaitListSize` is "the maximum number allowed on the waiting list for the
+  // class". `WebCapacity`, which this used to read, is "the maximum number of
+  // clients allowed to sign up online": an online-booking quota, not a waitlist.
+  const waitlistCapacity = num(k.WaitListSize);
   const waitlistCount = num(k.TotalBookedWaitlist);
   const name = typeof description.Name === 'string' ? description.Name : undefined;
   return {
@@ -437,6 +452,18 @@ export const mindbody = defineAdapter<MindbodyCredentials>({
       getClass: fetchClass,
 
       async enrollInClass(input) {
+        // AddClientToClassRequest has no notes property (ClientId, ClassId,
+        // Test, RequirePayment, Waitlist, SendEmail, WaitlistEntryId,
+        // ClientServiceId, CrossRegionalBooking*, UniqueId), so `Notes` was
+        // dropped upstream while the enrolment went ahead. Refuse it before
+        // anything is read or written.
+        if (input.notes) {
+          throw new UnibookingError({
+            provider: 'mindbody',
+            code: 'INVALID_INPUT',
+            message: 'Mindbody class enrolment has no notes field; omit notes',
+          });
+        }
         const c = await http.resolve();
         const clientId = required(input.customer?.id, 'customer.id (ClientId)');
         // Check capacity before writing. Mindbody will happily waitlist a client
@@ -466,12 +493,11 @@ export const mindbody = defineAdapter<MindbodyCredentials>({
             ClientId: clientId,
             ClassId: Number(input.classId),
             Waitlist: waitlist,
-            ...(input.notes ? { Notes: input.notes } : {}),
           },
         });
         const raw = res?.Class ?? res;
         return {
-          id: enrollmentId(input.classId, clientId),
+          id: enrollmentId(input.classId, clientId, waitlist),
           provider: 'mindbody',
           title: session.title,
           range: session.range,
@@ -617,8 +643,39 @@ export const mindbody = defineAdapter<MindbodyCredentials>({
       async cancelBooking(id, options) {
         const enrollment = parseEnrollmentId(id);
         if (enrollment) {
-          // A class enrollment is removed by ClassId + ClientId, not by visit id.
           const cc = await http.resolve();
+          if (enrollment.waitlisted) {
+            // RemoveFromWaitlist takes waitlist entry ids, so find this
+            // client's entry for this class first (GET WaitlistEntries).
+            const res = await http.request(cc, {
+              path: 'class/waitlistentries',
+              query: {
+                'request.classIds': enrollment.classId,
+                'request.clientIds': enrollment.clientId,
+              },
+            });
+            const entry = asArray(res?.WaitlistEntries, 'mindbody', 'WaitlistEntries').find(
+              (w: any) =>
+                w?.Id !== undefined &&
+                w?.Id !== null &&
+                (w.ClassId === undefined || String(w.ClassId) === enrollment.classId) &&
+                (w.Client?.Id === undefined || String(w.Client.Id) === enrollment.clientId),
+            );
+            if (entry) {
+              // No body and no email option on this call; it answers 200 with
+              // no response.
+              await http.request(cc, {
+                method: 'POST',
+                path: 'class/removefromwaitlist',
+                query: { 'request.waitlistEntryIds': Number(entry.Id) },
+                parse: 'none',
+              });
+              return;
+            }
+            // No entry left: a waitlisted client is moved into the class when a
+            // spot opens, so they are now enrolled. Remove them from the class.
+          }
+          // A class enrollment is removed by ClassId + ClientId, not by visit id.
           await http.request(cc, {
             method: 'POST',
             path: 'class/removeclientfromclass',

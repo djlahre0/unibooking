@@ -418,7 +418,7 @@ describe('vagaro wire format', () => {
         { headers: JSON_HEADERS },
       );
 
-    await makeClient().updateBooking('ap==', { title: 'VIP client' });
+    await makeClient().updateBooking('ap==', { title: 'VIP client', range: RANGE });
 
     expect(seen.appointmentNote).toBe('VIP client');
   });
