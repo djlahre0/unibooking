@@ -19,12 +19,15 @@ Google Calendar • Outlook • Microsoft Bookings • Square • Calendly • W
 [![License](https://img.shields.io/npm/l/unibooking)](LICENSE)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-blue)](https://www.typescriptlang.org/)
 [![Node](https://img.shields.io/badge/Node-20+-green)](https://nodejs.org/)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/djlahre0)
 
 🌐 **Documentation:** https://unibooking.vercel.app
 
 📦 **npm:** https://www.npmjs.com/package/unibooking
 
 ⭐ **If this project saves you time, please consider giving it a GitHub Star.**
+
+☕ **Want to support the work?** [Buy me a coffee](https://buymeacoffee.com/djlahre0)
 
 </div>
 
@@ -738,7 +741,17 @@ await client.listBookings({ range });
 
 `onRefresh` runs **before** the credentials are handed out. If your database
 write throws, the request does not proceed: continuing as though the token were
-saved is how a rotated refresh token gets lost permanently.
+saved is how a rotated refresh token gets lost permanently. A failed write is
+retried up to three times within the call, so make `onRefresh` idempotent. If it
+still fails, the new tokens are kept in memory (for up to an hour, or until they
+expire) and the next call in this process, from this client or any other built
+from the same grant, writes them before doing anything else, without spending
+the refresh token again.
+
+Concurrent refreshes of one grant are shared within the process, across every
+`withAutoRefresh` (and `connectionFor`) built from it, so two parallel requests
+never both spend a refresh token that the provider rotates. Across processes,
+serialize refreshes yourself (e.g. a row lock around loading the tokens).
 
 ## Provider support
 
@@ -754,7 +767,7 @@ don't use OAuth2 at all.
 | Acuity | `unibooking/oauth/acuity` | Token endpoint is form-encoded and rejects JSON |
 | Calendly | `unibooking/oauth/calendly` | Codes expire in 10 minutes; PKCE recommended |
 | Setmore | `unibooking/oauth/setmore` | **`refresh` only**, no authorization-code flow exists. The owner pastes a long-lived refresh token |
-| Wix | `unibooking/oauth/wix` | **No `authorizationUrl`**: the grant keys on an `instanceId` from app installation |
+| Wix | `unibooking/oauth/wix` | **No `authorizationUrl`**: `exchangeCode(instanceId)` mints a 4-hour token with the `client_credentials` grant Wix documents. There is no refresh token, so the instance id is returned as `refreshToken` and `refresh` re-mints with it |
 
 **Apple/CalDAV, Bookeo, Boulevard, Mindbody, Phorest and Zenoti have no module**
 they authenticate with app passwords, API keys, HTTP Basic or signed tokens.
@@ -820,8 +833,10 @@ providers genuinely differ:
 | `getService` / `getStaff` | `serviceCatalog` / `staffDirectory` | ✅ | ✅ |
 
 `getService` / `getStaff` exist wherever the list does: providers without a
-by-id endpoint page through the list for you and throw `NOT_FOUND` if it isn't
-there.
+by-id endpoint page through the list for you (up to 20 pages) and throw
+`NOT_FOUND` if the list ends without it. If the list goes on past that, they
+throw `UNSUPPORTED` rather than claim it does not exist: page through the list
+yourself. `customers.get` and `getCalendar` work the same way.
 
 ```ts
 const service = await client.createService!({
@@ -1197,15 +1212,24 @@ const resilient = withRetry(client, {
 Features
 
 - Exponential backoff
-- Retry-After support
+- Retry-After support (a wait longer than `maxDelayMs` is thrown to you, with
+  `retryAfterMs`, rather than retried early)
 - Network retry
 - Rate-limit retry
 - Safe idempotent retries
 
 `createBooking()` is never retried automatically unless an
-`idempotencyKey` is provided.
+`idempotencyKey` is provided **and the provider honours it**
+(`capabilities.idempotency`: Square, Outlook and Apple today).
+
+Everywhere else the key is ignored, so replaying a create that timed out after
+it succeeded would book twice. `enrollInClass()` is never retried: no provider
+accepts a key for it. `unsafeRetryCreates: true` overrides both.
 
 This prevents accidental duplicate bookings.
+
+`timeoutMs` (default 15000) covers the whole exchange, response body included.
+`0` or `Infinity` turns it off.
 
 ---
 
@@ -1628,8 +1652,12 @@ unibooking currently supports the following providers.
 >     providerOptions: { team_member_ids: ["TM_123"] },
 >   });
 >   ```
-> - Acuity has no list cursor: `max` only caps the count (default 100), so
->   narrow the range or raise `limit` on a busy calendar.
+> - Acuity has no list cursor of its own, so unibooking makes one: bookings
+>   come back oldest first, and a full page carries a `nextPageToken` that
+>   resumes after the last appointment returned. `createBooking` with a
+>   `staffId` books that calendar as a client would, so Acuity still checks
+>   availability; pass `providerOptions: { admin: true }` to book as an admin
+>   (no availability check, email optional).
 > - Apple/CalDAV deletes a whole resource, so cancelling a recurring booking
 >   removes the entire series. Expanded occurrences share one id: tell them
 >   apart via `RECURRENCE-ID` in `raw`.
@@ -1740,18 +1768,18 @@ catch (error) {
 
 Supported error codes
 
-| Code | Meaning |
-|------|---------|
-| AUTH | Authentication failed |
-| FORBIDDEN | Permission denied |
-| INVALID_INPUT | Invalid request |
-| NOT_FOUND | Resource does not exist |
-| CONFLICT | Booking conflict |
-| RATE_LIMIT | Too many requests |
-| NETWORK | Network failure |
-| TIMEOUT | Request timed out |
-| UNSUPPORTED | Provider limitation |
-| UPSTREAM | Provider returned an unexpected error |
+| Code | Meaning | HTTP | Retried by `withRetry` |
+|------|---------|------|------------------------|
+| AUTH | Authentication failed | 401 | no |
+| FORBIDDEN | Permission denied | 403 | no |
+| INVALID_INPUT | Invalid request | 400, 422, any other 4xx | no |
+| NOT_FOUND | Resource does not exist | 404, 410 | no |
+| CONFLICT | Booking or version conflict | 409, 412 | no |
+| RATE_LIMIT | Too many requests | 429, 425 | yes |
+| NETWORK | Network failure | - | yes |
+| TIMEOUT | Request timed out | 408, or `timeoutMs` | yes |
+| UNSUPPORTED | Provider limitation | 501 | no |
+| UPSTREAM | Provider returned an unexpected error | 5xx | yes |
 
 Every error may also contain
 
@@ -2436,6 +2464,13 @@ If unibooking has saved you time, there are several ways you can help.
 🧪 Contribute tests
 
 ❤️ Share it with other developers
+
+☕ [Buy me a coffee](https://buymeacoffee.com/djlahre0)
+
+unibooking is free and MIT licensed. Keeping 17 provider integrations correct
+as their APIs change takes ongoing time, and a coffee helps fund it.
+
+<a href="https://buymeacoffee.com/djlahre0"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black" alt="Buy Me a Coffee" height="40" /></a>
 
 Every contribution, large or small, helps improve the project.
 
