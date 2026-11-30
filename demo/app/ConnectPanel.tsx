@@ -52,13 +52,13 @@ function TrustBanner({ provider, signedIn }: { provider: string; signedIn?: bool
       ) : signedIn ? (
         <>
           <LockIcon size={15} />{' '}
-          <strong>Signed in: this call runs on the server, not your browser.</strong> Your token is
+          <strong>Signed in: this call runs on the server, not your browser.</strong>{' '}Your token is
           sealed in an HttpOnly session cookie from My Calendar; this page&apos;s JavaScript can
           never read it, and it is never sent here.
         </>
       ) : direct ? (
         <>
-          <ShieldIcon size={15} /> <strong>Your token never leaves this browser.</strong> It is sent
+          <ShieldIcon size={15} /> <strong>Your token never leaves this browser.</strong>{' '}It is sent
           directly from your machine to the provider&apos;s API: this demo&apos;s server is never
           involved.
         </>

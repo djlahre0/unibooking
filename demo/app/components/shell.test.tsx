@@ -32,6 +32,9 @@ describe('site header', () => {
     }
     expect(screen.getByRole('link', { name: 'GitHub repository' })).toBeTruthy();
     expect(screen.getByRole('link', { name: 'npm package' })).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'Buy me a coffee' }).getAttribute('href')).toBe(
+      'https://buymeacoffee.com/djlahre0',
+    );
   });
 
   it('opens search with Ctrl+K and filters as you type', async () => {

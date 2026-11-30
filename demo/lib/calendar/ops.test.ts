@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { google } from 'unibooking/adapters/google';
-import { readCalendarConfig } from './config';
+import { readCalendarConfig, type CalendarConfig } from './config';
 import { clientFor, RefreshFailed, runCalendarOp } from './ops';
 import type { CalendarSession, StoredTokens } from './session';
 import { fakeFetch } from './fake-fetch';
@@ -123,6 +123,47 @@ describe('clientFor', () => {
     net.on('POST', TOKEN_URL, { status: 400, body: { error: 'invalid_grant' } });
     const client = clientFor(expired, CONFIG, 'http://localhost:3000', undefined, () => {});
     await expect(runCalendarOp(client, 'listCalendars', {})).rejects.toBeInstanceOf(RefreshFailed);
+  });
+
+  it('reports a token-endpoint outage as itself, not as a dead grant', async () => {
+    net.on('POST', TOKEN_URL, { status: 503, body: {} });
+    const client = clientFor(expired, CONFIG, 'http://localhost:3000', undefined, () => {});
+    const err = await runCalendarOp(client, 'listCalendars', {}).catch((e: unknown) => e);
+    expect(err).not.toBeInstanceOf(RefreshFailed);
+    expect(err).toMatchObject({ code: 'UPSTREAM' });
+  });
+
+  // The app that issued a session can go away while the session is still live:
+  // the operator presses "Change setup", or a redeploy drops the env vars.
+  const NO_APP: CalendarConfig = {
+    enabled: true,
+    sessionSecret: CONFIG.sessionSecret,
+    providers: { google: false, outlook: false, apple: true },
+  };
+
+  it('keeps serving a live token after the app that issued it is removed', async () => {
+    net.on('GET', `${GCAL}users/me/calendarList`, { body: { items: [] } });
+    const live: CalendarSession = {
+      ...expired,
+      tokens: { accessToken: 'ok', refreshToken: 'r1', expiresAt: '2099-01-01T00:00:00Z' },
+    };
+    const client = clientFor(live, NO_APP, 'http://localhost:3000', undefined, () => {});
+    await runCalendarOp(client, 'listCalendars', {});
+    expect(net.calls[0]!.headers.get('authorization')).toBe('Bearer ok');
+  });
+
+  it('asks to reconnect once that token needs a refresh the removed app cannot do', async () => {
+    const client = clientFor(expired, NO_APP, 'http://localhost:3000', undefined, () => {});
+    await expect(runCalendarOp(client, 'listCalendars', {})).rejects.toBeInstanceOf(RefreshFailed);
+    expect(net.calls).toHaveLength(0);
+  });
+
+  it('reports an unreachable token endpoint as itself, not as a dead grant', async () => {
+    // No route registered: the fake fetch throws, as a dropped connection does.
+    const client = clientFor(expired, CONFIG, 'http://localhost:3000', undefined, () => {});
+    const err = await runCalendarOp(client, 'listCalendars', {}).catch((e: unknown) => e);
+    expect(err).not.toBeInstanceOf(RefreshFailed);
+    expect(err).toMatchObject({ code: 'NETWORK' });
   });
 
   it('targets the selected calendar', async () => {

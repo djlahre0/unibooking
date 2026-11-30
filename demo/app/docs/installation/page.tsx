@@ -137,7 +137,7 @@ const client = square(creds, {
 });
 `}</Code>
       <p>
-        A <code>baseUrl</code> override is how you reach a provider&apos;s sandbox, a regional host,
+        A <code>baseUrl</code>{' '}override is how you reach a provider&apos;s sandbox, a regional host,
         or a self-hosted CalDAV server. Each provider page lists the hosts it publishes.
       </p>
     </DocPage>

@@ -53,11 +53,11 @@ npm run dev
       <p>The sidebar groups providers by where their requests go:</p>
       <ul>
         <li>
-          <strong>On this device</strong> - Sample Data lives in your browser&apos;s storage. No
+          <strong>On this device</strong>{' '}- Sample Data lives in your browser&apos;s storage. No
           network.
         </li>
         <li>
-          <strong>In your browser:</strong> providers that accept cross-origin calls. Your token
+          <strong>In your browser:</strong>{' '}providers that accept cross-origin calls. Your token
           goes straight to the provider and never touches the explorer&apos;s server.
         </li>
         <li>

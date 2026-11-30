@@ -333,7 +333,7 @@ export default function CustomersTab({
                                   </button>
                                 ) : canWrite ? (
                                   <span className="cal-muted">
-                                    {label} can&apos;t delete clients through its API.
+                                    {label}{' '}can&apos;t delete clients through its API.
                                   </span>
                                 ) : null}
                               </div>

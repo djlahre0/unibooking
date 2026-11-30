@@ -64,7 +64,7 @@ const oauth = googleOAuth({
         </Step>
         <Step title="Send the user to consent">
           <p>
-            Store the returned <code>state</code> (and <code>codeVerifier</code> with PKCE) against
+            Store the returned <code>state</code> (and <code>codeVerifier</code>{' '}with PKCE) against
             the user&apos;s session before redirecting.
           </p>
           <Code>{`

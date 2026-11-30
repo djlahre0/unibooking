@@ -69,7 +69,13 @@ function isState(
 
 /** A provider entry parsed from localStorage: attacker-influenceable, so checked field-by-field. */
 function isSavedProvider(v: unknown): v is SavedProvider {
-  return isPlainObject(v) && isPlainObject(v.creds) && typeof v.env === 'string';
+  return (
+    isPlainObject(v) &&
+    isPlainObject(v.creds) &&
+    // Every value, not just the container: the page trims each one as a string.
+    Object.values(v.creds).every((value) => typeof value === 'string') &&
+    typeof v.env === 'string'
+  );
 }
 
 /** Never throws. Any failure, absent, corrupt, blocked, yields empty state. */

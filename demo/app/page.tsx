@@ -26,6 +26,7 @@ import {
   type UiState,
 } from '../lib/ui-state';
 import { useUiState } from '../lib/use-ui-state';
+import { useSectionCalls } from '../lib/use-section-calls';
 import ConnectPanel from './ConnectPanel';
 import EnvironmentControl from './EnvironmentControl';
 import PersistenceControls from './PersistenceControls';
@@ -165,8 +166,9 @@ export default function Home() {
       credEdits[selectedProvider] ?? loadState().providers[selectedProvider]?.creds ?? EMPTY_CREDS,
     [credEdits, selectedProvider],
   );
-  const [loadingSection, setLoadingSection] = useState('');
-  const busy = (s: string) => loadingSection === s;
+  // In-flight state per section, and answers that only land under the provider
+  // they were asked of: see useSectionCalls.
+  const { wrap, busy, elapsedMs } = useSectionCalls(selectedProvider);
 
   // Whether the visitor is signed in via My Calendar, and to which providers
   // this deployment even offers it -- fetched once here (not by call.ts on
@@ -301,7 +303,6 @@ export default function Home() {
   // ResultBox takes it as its own prop rather than a field on ActionResult,
   // because that type is also produced by the server proxy route and by
   // serializeError, neither of which knows the browser-side wall-clock time.
-  const [elapsedMs, setElapsedMs] = useState<Record<string, number>>({});
 
   const updateCred = useCallback(
     (key: string, value: string) =>
@@ -315,23 +316,6 @@ export default function Home() {
         },
       })),
     [selectedProvider],
-  );
-
-  const wrap = useCallback(
-    async (section: string, fn: () => Promise<ActionResult>, setter: (r: ActionResult) => void) => {
-      setLoadingSection(section);
-      const startedAt = performance.now();
-      try {
-        const result = await fn();
-        setter(result);
-      } catch (e) {
-        setter({ ok: false, error: { message: String(e) } });
-      } finally {
-        setElapsedMs((prev) => ({ ...prev, [section]: performance.now() - startedAt }));
-        setLoadingSection('');
-      }
-    },
-    [],
   );
 
   // Default window for List Bookings / withRetry / collectAll / listAll: the

@@ -22,14 +22,17 @@ import { withRetry } from 'unibooking';
 const client = withRetry(square(creds), {
   retries: 3,        // after the first attempt (default 3)
   baseDelayMs: 200,  // default 200, doubled each time
-  maxDelayMs: 10_000 // ceiling, also applied to Retry-After (default 10000)
+  maxDelayMs: 10_000 // ceiling on each wait (default 10000)
 });
 `}</Code>
       <p>
         It retries <code>RATE_LIMIT</code>, <code>UPSTREAM</code>, <code>NETWORK</code> and{' '}
         <code>TIMEOUT</code>, with jitter, and waits for a server&apos;s <code>Retry-After</code>{' '}
-        when one is sent. Everything else (<code>AUTH</code>, <code>CONFLICT</code>,{' '}
-        <code>INVALID_INPUT</code>) fails immediately, because a retry cannot fix it.
+        when one is sent. A <code>Retry-After</code> longer than <code>maxDelayMs</code> is not cut
+        short: the <code>RATE_LIMIT</code> error is thrown to you, with <code>retryAfterMs</code>,
+        so you can wait as long as the server asked. Everything else (<code>AUTH</code>,{' '}
+        <code>CONFLICT</code>, <code>INVALID_INPUT</code>) fails immediately, because a retry cannot
+        fix it.
       </p>
 
       <H2>What is never retried</H2>
@@ -39,8 +42,12 @@ const client = withRetry(square(creds), {
       </p>
       <ul>
         <li>
-          <code>createBooking</code> and <code>enrollInClass</code>, unless you pass an{' '}
-          <code>idempotencyKey</code>.
+          <code>createBooking</code>, unless you pass an <code>idempotencyKey</code> to a provider
+          that honours it (<code>capabilities.idempotency</code>). Everywhere else the key is
+          ignored, so a replay would book twice.
+        </li>
+        <li>
+          <code>enrollInClass</code>: no provider accepts a key for it.
         </li>
         <li>
           <code>createService</code>, <code>createStaff</code>, <code>customers.create</code> and{' '}

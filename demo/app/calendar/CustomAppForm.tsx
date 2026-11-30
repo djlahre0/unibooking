@@ -138,7 +138,7 @@ export default function CustomAppForm({
             onChange={(e) => setTenant(e.target.value)}
           />
           <p className="field-help">
-            Leave blank for <code>common</code> (work, school and personal accounts), or enter your
+            Leave blank for <code>common</code>{' '}(work, school and personal accounts), or enter your
             app&apos;s directory (tenant) ID to restrict sign-in to one organization.
           </p>
         </div>

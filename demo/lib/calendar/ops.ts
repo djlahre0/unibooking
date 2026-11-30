@@ -1,4 +1,6 @@
 import {
+  isRetryable,
+  isUnibookingError,
   listAll,
   UnibookingError,
   type BookingClient,
@@ -10,6 +12,7 @@ import { outlook } from 'unibooking/adapters/outlook';
 import { apple } from 'unibooking/adapters/apple';
 import { withAutoRefresh, type OAuthClient, type OAuthTokens } from 'unibooking/oauth';
 import { assertSafeCalendarUrl } from '../validate-caldav';
+import { serverFetchFor } from '../server-fetch';
 import { markCancelled, setEventStatus, type EventStatus } from '../cancel-event';
 import { customOAuthClient, oauthClient, redirectUri, type CalendarConfig } from './config';
 import type { CalendarSession, StoredTokens } from './session';
@@ -29,9 +32,13 @@ import type { CalendarOp, EventInput } from './types';
 export const MAX_EVENTS = 250;
 const MAX_CALENDAR_PAGES = 5;
 const OPTIONS = { timeoutMs: 10_000 };
+/** Server-side calls never follow a provider's redirect to another host. */
+const optionsFor = (provider: string) => ({ ...OPTIONS, fetch: serverFetchFor(provider) });
 
-/** The refresh-token exchange failed. Distinct from an API failure because the
- *  route answers it differently: the grant is gone, so the session is cleared. */
+/** The refresh-token exchange was refused. Distinct from an API failure because
+ *  the route answers it differently: the grant is gone, so the session is
+ *  cleared. A transient failure of the token endpoint is NOT this: see
+ *  `clientFor`. */
 export class RefreshFailed extends Error {
   constructor(readonly reason: unknown) {
     super('token refresh failed');
@@ -61,21 +68,47 @@ export function clientFor(
     // A calendar id is a CalDAV URL the server will fetch with the user's
     // password attached, so it gets the same SSRF guard as the proxy route.
     const calendarUrl = calendarId ? assertSafeCalendarUrl(calendarId) : undefined;
-    return apple({ ...session.apple, ...(calendarUrl ? { calendarUrl } : {}) }, OPTIONS);
+    return apple(
+      { ...session.apple, ...(calendarUrl ? { calendarUrl } : {}) },
+      optionsFor('apple'),
+    );
   }
 
   // "Bring your own OAuth app" sessions carry their own client id/secret --
   // refresh must use the SAME app that issued the token, not the deployer's
   // env-configured one (which may not even exist).
-  const base = session.custom
-    ? customOAuthClient(session.provider, session.custom, redirectUri(origin, session.provider))
-    : oauthClient(config, session.provider, redirectUri(origin, session.provider));
+  //
+  // Built on demand, because the app is needed only to REFRESH and it can be
+  // gone while the session is still live: the operator pressed "Change setup",
+  // or a redeploy dropped the env vars. A token that has not expired keeps
+  // working without it, so a missing app must not fail every call up front.
+  const { provider, custom } = session;
+  const redirect = redirectUri(origin, provider);
+  const app = (): OAuthClient =>
+    custom
+      ? customOAuthClient(provider, custom, redirect)
+      : oauthClient(config, provider, redirect);
   const oauth: OAuthClient = {
-    ...base,
+    provider,
+    authorizationUrl: (options) => app().authorizationUrl(options),
+    exchangeCode: (code, options) => app().exchangeCode(code, options),
     refresh: async (refreshToken) => {
+      let base: OAuthClient;
+      try {
+        base = app();
+      } catch (e) {
+        // The app that issued this grant is no longer configured, so the grant
+        // can never be renewed: the same answer as a refused refresh.
+        throw new RefreshFailed(e);
+      }
       try {
         return await base.refresh(refreshToken);
       } catch (e) {
+        // An outage, timeout or rate limit at the token endpoint says nothing
+        // about the grant: the refresh token is still good, so the failure
+        // goes out as itself and the session survives it. Everything else
+        // (invalid_grant, a rejected client) fails the same way every time.
+        if (isUnibookingError(e) && isRetryable(e.code)) throw e;
         throw new RefreshFailed(e);
       }
     },
@@ -86,7 +119,8 @@ export function clientFor(
     onRefresh: (t) => onRefresh(storedTokens(t)),
     toCreds: (t) => ({ accessToken: t.accessToken, ...(calendarId ? { calendarId } : {}) }),
   });
-  return session.provider === 'google' ? google(creds, OPTIONS) : outlook(creds, OPTIONS);
+  const options = optionsFor(session.provider);
+  return session.provider === 'google' ? google(creds, options) : outlook(creds, options);
 }
 
 type Args = Record<string, unknown>;
@@ -208,7 +242,10 @@ export async function runCalendarOp(
     }
     case 'updateCalendar': {
       if (!client.updateCalendar) throw invalid(client, 'this provider cannot rename calendars');
-      return client.updateCalendar(text(client, args, 'calendarId'), calendarFields(client, args, false));
+      return client.updateCalendar(
+        text(client, args, 'calendarId'),
+        calendarFields(client, args, false),
+      );
     }
     case 'deleteCalendar': {
       if (!client.deleteCalendar) throw invalid(client, 'this provider cannot delete calendars');

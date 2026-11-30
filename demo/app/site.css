@@ -200,6 +200,11 @@ kbd {
   color: #cb3837;
 }
 
+/* Amber rather than the brand's own #ffdd00, which is unreadable on paper. */
+.icon-link-support:hover {
+  color: #b7791f;
+}
+
 .theme-toggle {
   display: inline-flex;
   gap: 2px;

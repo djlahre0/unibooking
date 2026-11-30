@@ -128,7 +128,7 @@ export default function MappingTab({
         <div className="card">
           <div className="card-title">Mapping</div>
           <p className="cal-muted">
-            {label} has no staff or services to map. Mapping links your project&apos;s staff and
+            {label}{' '}has no staff or services to map. Mapping links your project&apos;s staff and
             services to a booking platform&apos;s, such as Square or the Sample Salon.
           </p>
         </div>

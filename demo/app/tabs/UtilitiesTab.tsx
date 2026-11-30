@@ -68,8 +68,8 @@ export default function UtilitiesTab({
               <h4>withRetry</h4>
               <p>
                 Wrap a client for exponential backoff on transient errors. Honors{' '}
-                <code>retryAfterMs</code> from RATE_LIMIT. Safe for creates only with{' '}
-                <code>idempotencyKey</code>.
+                <code>retryAfterMs</code> from RATE_LIMIT. Retries a create only with an{' '}
+                <code>idempotencyKey</code> on a provider that honours it.
               </p>
             </div>
           </div>

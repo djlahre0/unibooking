@@ -11,6 +11,9 @@ export const SITE_TAGLINE = 'One TypeScript API for 17 booking and calendar prov
 export const SITE_DESCRIPTION =
   'unibooking is a stateless TypeScript library with one API for Google Calendar, Outlook, Apple iCloud, Square, Acuity, Calendly, Mindbody and 10 more booking and calendar providers. Try every call in the browser and read the setup guides.';
 
+/** Where to support the project: linked from the header and the READMEs. */
+export const SUPPORT_URL = 'https://buymeacoffee.com/djlahre0';
+
 export function siteUrl(): URL {
   const raw = process.env.APP_URL?.trim();
   try {

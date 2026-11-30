@@ -1,6 +1,11 @@
 import { withRetry, collectAll, listAll, UnibookingError } from 'unibooking';
 import type { BookingClient } from 'unibooking';
-import { CALENDAR_PROVIDERS, markCancelled, setEventStatus, type EventStatus } from './cancel-event';
+import {
+  CALENDAR_PROVIDERS,
+  markCancelled,
+  setEventStatus,
+  type EventStatus,
+} from './cancel-event';
 
 /**
  * The set of client-requiring operations. Shared verbatim by both transports:
@@ -214,20 +219,42 @@ export async function dispatch(
   args: any,
 ): Promise<unknown> {
   switch (op) {
-    case 'createBooking':
+    case 'createBooking': {
+      // Provider-specific fields (Acuity's `admin`, Square's
+      // `service_variation_version`, …) go through as given, but only as an
+      // object: anything else would be spread into the request as garbage.
+      const options = args.providerOptions;
+      if (
+        options !== undefined &&
+        (options === null || typeof options !== 'object' || Array.isArray(options))
+      ) {
+        throw new UnibookingError({
+          provider: client.id,
+          code: 'INVALID_INPUT',
+          message: 'providerOptions must be a JSON object, e.g. {"admin": true}',
+        });
+      }
       return client.createBooking({
         title: args.title,
         range: { start: args.start, end: args.end },
         ...(args.serviceId ? { serviceId: args.serviceId } : {}),
         ...(args.staffId ? { staffId: args.staffId } : {}),
-        ...(args.customerName || args.customerEmail
-          ? { customer: { name: args.customerName, email: args.customerEmail } }
+        ...(args.customerName || args.customerEmail || args.customerPhone
+          ? {
+              customer: {
+                ...(args.customerName ? { name: args.customerName } : {}),
+                ...(args.customerEmail ? { email: args.customerEmail } : {}),
+                ...(args.customerPhone ? { phone: args.customerPhone } : {}),
+              },
+            }
           : {}),
+        ...(options ? { providerOptions: options } : {}),
         ...(args.idempotencyKey ? { idempotencyKey: args.idempotencyKey } : {}),
         // Calendar Sync writes a marker here so a re-sync recognises its own
         // copies; ignored by providers without a description field.
         ...(args.description ? { description: String(args.description) } : {}),
       });
+    }
 
     case 'getBooking':
       return client.getBooking(args.bookingId);
@@ -468,17 +495,22 @@ export async function dispatch(
     case 'createCalendar':
       return need(client, 'createCalendar', 'creating calendars')(calendarInput(args) as never);
     case 'updateCalendar':
-      return need(client, 'updateCalendar', 'updating calendars')(
-        String(args.id),
-        calendarInput(args),
-      );
+      return need(
+        client,
+        'updateCalendar',
+        'updating calendars',
+      )(String(args.id), calendarInput(args));
     case 'deleteCalendar':
       await need(client, 'deleteCalendar', 'deleting calendars')(String(args.id));
       return { deleted: true, id: args.id };
 
     // ── Client records: each optional on customers, behind its own flag ──
     case 'listCustomers':
-      return customerOp(client, 'list', 'listing customers')({
+      return customerOp(
+        client,
+        'list',
+        'listing customers',
+      )({
         ...(args?.limit ? { limit: Number(args.limit) } : {}),
         ...(args?.pageToken ? { pageToken: String(args.pageToken) } : {}),
         ...(args?.email ? { email: String(args.email) } : {}),
@@ -489,10 +521,11 @@ export async function dispatch(
     case 'createCustomer':
       return customerOp(client, 'create', 'creating customers')(customerInput(args));
     case 'updateCustomer':
-      return customerOp(client, 'update', 'updating customers')(
-        String(args.id),
-        customerInput(args),
-      );
+      return customerOp(
+        client,
+        'update',
+        'updating customers',
+      )(String(args.id), customerInput(args));
     case 'deleteCustomer':
       await customerOp(client, 'delete', 'deleting customers')(String(args.id));
       return { deleted: true, id: args.id };

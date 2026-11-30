@@ -86,7 +86,7 @@ export default function Production() {
           Compare <code>state</code> on every callback, and use PKCE (<code>pkce: true</code>).
         </Check>
         <Check>
-          Google: the <code>calendar</code> scope is sensitive, so complete Google&apos;s app
+          Google: the <code>calendar</code>{' '}scope is sensitive, so complete Google&apos;s app
           verification before opening sign-in to the public.
         </Check>
         <Check>

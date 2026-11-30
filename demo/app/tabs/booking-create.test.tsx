@@ -105,6 +105,32 @@ describe('Create Booking form', () => {
     expect(input.end).toBe('2026-09-22T10:45:00+05:30');
   });
 
+  it('sends the customer phone and provider options typed into the form', async () => {
+    const user = userEvent.setup();
+    render(<BookingsTab {...props} />);
+    await user.type(screen.getByLabelText('Customer Phone'), '+1 555 0100');
+    await user.type(screen.getByLabelText(/Provider options/), '{{"admin": true}');
+    await user.click(screen.getByRole('button', { name: /Create Booking/ }));
+    await vi.waitFor(() => expect(create).toHaveBeenCalled());
+    const input = create.mock.calls[0]![2];
+    expect(input.customerPhone).toBe('+1 555 0100');
+    expect(input.providerOptions).toEqual({ admin: true });
+  });
+
+  it('shows an error instead of sending provider options that are not a JSON object', async () => {
+    const user = userEvent.setup();
+    const setBookingResult = vi.fn();
+    render(<BookingsTab {...props} setBookingResult={setBookingResult} />);
+    await user.type(screen.getByLabelText(/Provider options/), 'admin: true');
+    await user.click(screen.getByRole('button', { name: /Create Booking/ }));
+    await vi.waitFor(() => expect(setBookingResult).toHaveBeenCalled());
+    expect(create).not.toHaveBeenCalled();
+    expect(setBookingResult.mock.calls[0]![0]).toMatchObject({
+      ok: false,
+      error: { code: 'INVALID_INPUT' },
+    });
+  });
+
   it('sends UTC instants when the zone is UTC', async () => {
     const user = userEvent.setup();
     render(<BookingsTab {...props} />);

@@ -70,7 +70,7 @@ export default function PersistenceControls({
 
       {remember && available && (
         <div id={SAVED_NOTE_ID} role="note" className="persistence-warning">
-          <strong>Saved on this device.</strong> These credentials sit in this browser&apos;s
+          <strong>Saved on this device.</strong>{' '}These credentials sit in this browser&apos;s
           localStorage until you clear them. Don&apos;t use this on a shared computer.
         </div>
       )}

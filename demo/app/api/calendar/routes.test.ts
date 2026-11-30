@@ -620,6 +620,27 @@ describe('call', () => {
     expect(res.headers.getSetCookie().some((c) => c.startsWith('ub_cal.0=;'))).toBe(true);
   });
 
+  it('keeps the session when the token endpoint is only temporarily failing', async () => {
+    // An outage at the provider's token endpoint is not a revoked grant: the
+    // refresh token is still good, so the session must survive the blip.
+    const expired = {
+      ...GOOGLE_SESSION,
+      tokens: { ...GOOGLE_SESSION.tokens, expiresAt: '2000-01-01T00:00:00Z' },
+    };
+    net.on('POST', TOKEN_URL, { status: 503, body: { error: 'backend_error' } });
+    const res = await call(
+      post(
+        '/api/calendar/call',
+        { op: 'listCalendars', args: {} },
+        { cookie: await sessionCookie(expired) },
+      ),
+    );
+    const body = await res.json();
+    expect(body).toMatchObject({ ok: false, error: { code: 'UPSTREAM', retryable: true } });
+    expect(body.reconnect).toBeUndefined();
+    expect(res.headers.getSetCookie().some((c) => c.startsWith('ub_cal.0=;'))).toBe(false);
+  });
+
   it('refuses an Apple calendar id outside iCloud', async () => {
     const appleSession: CalendarSession = {
       provider: 'apple',
